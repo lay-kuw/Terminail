@@ -102,6 +102,7 @@ final class AgentState {
     var hookStatus = false  // hooks から「始まり・終わり・承認待ち」が届いている（届いていれば、そちらを正とする）
     var hookDoing = false   // hooks から「いまやっていること」が届いている
     var quiet = 0           // 画面から「考え中」が消えて何回目か（すぐに「完了」にしないため）
+    var lastHook: Double = 0    // 最後に hooks から知らせが届いた時刻
     /// 起動したばかりで、まだ何も頼んでいない（「Your turn」のかわりにごあいさつ）
     private(set) var fresh = true
 
@@ -161,29 +162,37 @@ enum AgentScreen {
     private static let spinner = try? NSRegularExpression(
         pattern: "^\\s*[^\\s\\w]?\\s*[A-Za-z][\\w-]*(…|\\.\\.\\.)?\\s*\\(\\s*(\\d+m\\s*)?\\d+s\\b", options: [])
 
+    /// 承認の選択肢の行（「❯ 1. Yes」「› 1. Yes, proceed (y)」）。行の頭にあるものだけ（文章の中の「1. Yes」は数えない）
     private static let yesOption = try? NSRegularExpression(
-        pattern: "(^|[\\s❯>›])1[.)]\\s*(yes|allow|approve|proceed)", options: [.caseInsensitive])
+        pattern: "^[\\s│┃|]*[❯>›]?\\s*1[.)]\\s*(yes|allow|approve|proceed)", options: [.caseInsensitive])
+
+    /// 見るのは画面のいちばん下のあたりだけ（AI の入力欄・考え中の表示・承認のたずねはそこに出る）。
+    /// 上のほうに残っている返事の文章に「esc to interrupt」や「permission」が書いてあっても、取り違えないように
+    static let tailLines = 14
 
     static func scan(_ lines: [String]) -> Info {
         var info = Info()
+        let tail = lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.suffix(tailLines)
         var asked = false
-        var yes = false
-        for raw in lines {
+        for raw in tail {
             let l = raw.lowercased()
             let spin = spinner?.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) != nil
             if l.contains("esc to interrupt") || l.contains("esc to cancel") || spin {
                 info.busy = true
                 info.activity = activityText(raw)
             }
+            // 承認：たずね文があって、その下に選択肢（または y/n）が並んでいるときだけ
             if l.contains("do you want") || l.contains("allow this") || l.contains("would you like to run")
                 || l.contains("requires approval") || l.contains("permission") {
+                if !asked { info.question = raw.trimmingCharacters(in: CharacterSet(charactersIn: " │┃|")) }
                 asked = true
-                if info.question.isEmpty { info.question = raw.trimmingCharacters(in: .whitespaces) }
             }
-            if l.contains("(y/n)") || l.contains("[y/n]") || l.contains("allow once") || l.contains("yes, proceed") { yes = true }
-            if let re = yesOption, re.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) != nil { yes = true }
+            let t = l.trimmingCharacters(in: CharacterSet(charactersIn: " │┃|"))
+            let yn = t.hasSuffix("(y/n)") || t.hasSuffix("[y/n]")
+            if asked && (yn || yesOption?.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) != nil) {
+                info.approval = true
+            }
         }
-        info.approval = asked && yes
         return info
     }
 
@@ -218,6 +227,12 @@ struct AgentHookEvent {
     let type: String
     /// Antigravity の Stop：false なら、まだ続きがある
     let idle: String
+    /// AI が作業しているフォルダ（宛て先の画面が見つからないとき、これで探す）
+    let cwd: String
+    /// 会話の ID（一度宛て先がわかったら、同じ会話の知らせは同じ画面へ）
+    let session: String
+    /// hooks を呼んだプロセスの端末（「ttys005」）。AI の画面から呼ばれていればその画面、裏のサーバーからなら空
+    let tty: String
 
     init?(_ info: [AnyHashable: Any]) {
         func s(_ k: String) -> String { info[k] as? String ?? "" }
@@ -231,6 +246,9 @@ struct AgentHookEvent {
         message = s("message")
         type = s("type")
         idle = s("idle")
+        cwd = s("cwd")
+        session = s("session")
+        tty = s("tty")
     }
 }
 
@@ -272,10 +290,23 @@ enum HookCLI {
             "prompt": String(prompt.prefix(200)),
             "message": String(str(json["message"]).prefix(200)),
             "type": str(json["notification_type"]),
-            "idle": idle
+            "idle": idle,
+            "cwd": str(json["cwd"]),
+            "session": [json["session_id"], json["sessionId"], json["conversationId"]].map(str).first { !$0.isEmpty } ?? "",
+            "tty": controllingTTY()
         ]
         DistributedNotificationCenter.default().postNotificationName(AgentHookEvent.name, object: nil,
                                                                     userInfo: info, deliverImmediately: true)
+    }
+
+    /// このプロセスの端末の名前（「ttys005」）。端末を持たない（裏で動くサーバーから呼ばれた）なら空
+    private static func controllingTTY() -> String {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &info, size) == size, info.e_tdev != UInt32.max,
+              let n = devname(dev_t(bitPattern: info.e_tdev), S_IFCHR) else { return "" }
+        let name = String(cString: n)
+        return name.hasPrefix("tty") ? name : ""
     }
 
     /// hooks が渡してくる情報（標準入力の JSON）。1秒待っても来なければあきらめる（AI を止めないように）

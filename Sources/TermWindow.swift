@@ -402,6 +402,7 @@ final class TermWindow: NSObject, NSWindowDelegate {
         show(t)
         if t.alert && window.isKeyWindow { t.alert = false }
         updateTabBar()
+        if looking(at: t) { markSeen(t) }
     }
 
     /// ⌘]：タブ1の画面1 → タブ1の画面2 → タブ2の画面1 … の順に進む（最後まで行ったら最初に戻る）
@@ -681,8 +682,29 @@ final class TermWindow: NSObject, NSWindowDelegate {
         }
         guard let a = p.agent else { return }
         let before = a.status
+        // hooks が届いている AI が一息ついているあいだ（Done・Your turn）は、画面を読まない（次の始まりは hooks で届く）
+        if a.hookStatus && a.status != .thinking && a.status != .approval { return }
         let info = AgentScreen.scan(p.view.screenLines(p.view.term.rows))
-        if info.approval {
+        if a.hookStatus {
+            // hooks が届いている AI は、様子を hooks で決める（画面の読み取りで上書きしない）。
+            // 画面は「やっていること」の一言と、hooks が来ない終わり方（esc で止めた・拒否した）を見つけるのにだけ使う
+            if info.busy && a.status == .thinking && !a.hookDoing && !info.activity.isEmpty { a.doing = info.activity }
+            // 承認の hooks がない AI（Antigravity）のために、作業の途中で承認のたずねが出たときだけは画面から拾う
+            if info.approval && a.status == .thinking {
+                if a.request.isEmpty { a.request = info.question }
+                a.set(.approval)
+            }
+            let stuck = (a.status == .thinking && !info.busy) || (a.status == .approval && !info.approval && !info.busy)
+            if stuck && CACurrentMediaTime() - a.lastHook > 3 {
+                a.quiet += 1
+                if a.quiet >= (a.status == .approval ? 30 : 20) {
+                    a.request = ""
+                    a.set(.waiting)
+                }
+            } else {
+                a.quiet = 0
+            }
+        } else if info.approval {
             if a.request.isEmpty { a.request = info.question }
             a.quiet = 0
             a.set(.approval)
@@ -703,26 +725,34 @@ final class TermWindow: NSObject, NSWindowDelegate {
         if a.status != before { statusChanged(t, p, a) }
     }
 
-    /// hooks から届いた知らせ。この窓の画面のものなら反映して true
-    func handleHook(_ e: AgentHookEvent) -> Bool {
-        for t in tabs {
-            for p in t.panes where p.view.paneID == e.pane {
-                let a: AgentState
-                if let cur = p.agent, cur.kind == e.kind {
-                    a = cur
-                } else {
-                    a = AgentState(kind: e.kind)
-                    p.agent = a
-                    sparkle(t, count: 6)
-                }
-                let before = a.status
-                applyHook(e, to: a)
-                if a.status != before { statusChanged(t, p, a) }
-                refreshAgents()
-                return true
-            }
+    /// その AI が前面で動いている画面（hooks の知らせを渡してよい画面）
+    func panes(running k: AgentKind) -> [(Tab, Pane)] {
+        tabs.flatMap { t in t.panes.filter { runs($0, k) }.map { (t, $0) } }
+    }
+
+    private func runs(_ p: Pane, _ k: AgentKind) -> Bool {
+        if p.agent?.kind == k { return true }
+        // AI が起動した直後は、まだ見回りで見分けていないことがあるので、その場で調べる
+        guard let name = p.view.pty.foregroundCommand else { return false }
+        return AgentKind.detect(name: name, args: p.view.pty.foregroundArgs) == k
+    }
+
+    /// hooks から届いた知らせを、その画面に反映する（宛て先は AppDelegate が確かめてから渡す）
+    func deliverHook(_ e: AgentHookEvent, _ t: Tab, _ p: Pane) {
+        let a: AgentState
+        if let cur = p.agent, cur.kind == e.kind {
+            a = cur
+        } else {
+            a = AgentState(kind: e.kind)
+            p.agent = a
+            sparkle(t, count: 6)
         }
-        return false
+        let before = a.status
+        a.lastHook = CACurrentMediaTime()
+        a.quiet = 0
+        applyHook(e, to: a)
+        if a.status != before { statusChanged(t, p, a) }
+        refreshAgents()
     }
 
     private func applyHook(_ e: AgentHookEvent, to a: AgentState) {
@@ -752,11 +782,11 @@ final class TermWindow: NSObject, NSWindowDelegate {
         case "Notification":
             a.hookStatus = true
             let m = (e.message + " " + e.type).lowercased()
+            // 承認のたずねだけ使う。「入力を待っています」の知らせは使わない
+            // （Done → Your turn は、そのタブを見たときに変える。AI によって変わり方がちがわないように）
             if m.contains("permission") || m.contains("approv") {
                 a.request = a.doing.isEmpty ? e.message : a.doing
                 a.set(.approval)
-            } else {
-                a.set(.waiting)
             }
         case "Stop", "AfterAgent", "SessionEnd":
             if e.idle == "false" { break }       // Antigravity：まだ続きがある
@@ -775,8 +805,31 @@ final class TermWindow: NSObject, NSWindowDelegate {
         return String(one.prefix(80))
     }
 
+    /// いまそのタブを見ているか（アプリが前・このウィンドウが前・そのタブを出している）
+    private func looking(at t: Tab) -> Bool {
+        NSApp.isActive && window.isKeyWindow && window.isVisible && isShowing(t)
+    }
+
+    /// タブを見た：終わっていた AI（Done）を、次はあなたの番（Your turn）にする
+    private func markSeen(_ t: Tab) {
+        var changed = false
+        for p in t.panes {
+            guard let a = p.agent, a.status == .done, a.set(.waiting) else { continue }
+            changed = true
+            onAgentStatus?(self, t, p, a.status)
+        }
+        if changed { refreshAgents() }
+    }
+
     private func statusChanged(_ t: Tab, _ p: Pane, _ a: AgentState) {
         if a.status == .done && a.thought > 3 { sparkle(t, count: 12) }   // おつかれさまのキラキラ
+        // 見ているタブで終わったら、Done を少し見せてから Your turn に
+        if a.status == .done && looking(at: t) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self, weak t] in
+                guard let self, let t, self.looking(at: t) else { return }
+                self.markSeen(t)
+            }
+        }
         if a.status == .approval { sparkle(t, count: 12, color: a.status.color(colors.palette)) }   // 呼ばれてるよのキラキラ（薄い紫）
         onAgentStatus?(self, t, p, a.status)
     }
@@ -1119,6 +1172,7 @@ final class TermWindow: NSObject, NSWindowDelegate {
     func windowDidBecomeKey(_ notification: Notification) {
         for p in tabs[active].panes { p.view.needsDisplay = true }
         clearAlert()
+        if tabs.indices.contains(active) { markSeen(tabs[active]) }
     }
     func windowDidResignKey(_ notification: Notification) {
         for p in tabs[active].panes { p.view.needsDisplay = true }

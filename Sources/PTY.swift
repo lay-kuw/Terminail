@@ -162,6 +162,12 @@ final class PTY {
         _ = ioctl(fd, kTIOCSWINSZ, &ws)
     }
 
+    /// この画面の端末の名前（「ttys005」）。hooks の知らせが、どの画面の AI から来たかを見分けるのに使う
+    var ttyName: String {
+        guard fd >= 0, let p = ptsname(fd) else { return "" }
+        return (String(cString: p) as NSString).lastPathComponent
+    }
+
     func terminate() {
         if pid > 0 { kill(pid, SIGHUP) }
     }

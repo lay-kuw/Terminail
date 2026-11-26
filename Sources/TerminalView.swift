@@ -1193,7 +1193,11 @@ final class TerminalView: NSView, NSTextInputClient {
 
     // MARK: - キー入力
 
+    /// 最後に Enter を押した時刻。hooks の「頼みごとを送った」知らせを、どの画面のものか見分けるのに使う
+    private(set) var lastEnter: Double = 0
+
     private func send(_ s: String) {
+        if s.contains("\r") { lastEnter = CACurrentMediaTime() }
         if viewOffset != 0 { viewOffset = 0; needsDisplay = true }
         pty.write(s)
     }

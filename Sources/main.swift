@@ -347,9 +347,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     @objc private func agentHook(_ n: Notification) {
         guard let info = n.userInfo, let e = AgentHookEvent(info) else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            for w in self.windows where w.handleHook(e) { break }
+            guard let self, let (w, t, p) = self.hookTarget(e) else { return }
+            w.deliverHook(e, t, p)
         }
+    }
+
+    /// 会話の ID → その会話の AI が動いている画面の目印
+    private var hookSessions: [String: String] = [:]
+
+    /// hooks の知らせの宛て先。知らせについてくる画面の目印（TERMINAIL_PANE）は、そのまま信じない：
+    /// Codex は裏で動く app-server が hooks を呼ぶので、そのサーバーを最初に起動した画面の目印が、ほかの画面の知らせにもつく。
+    /// その AI が前面で動いている画面だけを候補にして、確かな順に決める
+    private func hookTarget(_ e: AgentHookEvent) -> (TermWindow, Tab, Pane)? {
+        let all = windows.flatMap { w in w.panes(running: e.kind).map { (w, $0.0, $0.1) } }
+        guard !all.isEmpty else { return nil }
+        func bind(_ hit: (TermWindow, Tab, Pane)) -> (TermWindow, Tab, Pane) {
+            guard !e.session.isEmpty else { return hit }
+            let id = hit.2.view.paneID
+            hookSessions = hookSessions.filter { $0.value != id }     // その画面の前の会話は忘れる（/new など）
+            hookSessions[e.session] = id
+            return hit
+        }
+        // 1. hooks を呼んだプロセスの端末が、その画面（AI の画面から直接呼ばれた。いちばん確か）
+        if !e.tty.isEmpty, let hit = all.first(where: { $0.2.view.pty.ttyName == e.tty }) { return bind(hit) }
+        // 2. この会話の画面が、もうわかっている
+        if !e.session.isEmpty, let id = hookSessions[e.session], let hit = all.first(where: { $0.2.view.paneID == id }) { return hit }
+        // 3. 頼みごとを送った知らせ：直前（3秒以内）に Enter を押した画面が1つだけなら、そこ（会話の ID を覚える）
+        if e.event == "UserPromptSubmit" || e.event == "PreInvocation" {
+            let now = CACurrentMediaTime()
+            let typed = all.filter { now - $0.2.view.lastEnter < 3 }
+            if typed.count == 1 { return bind(typed[0]) }
+        }
+        // 4. 作業フォルダで絞る。1つだけならそこ（会話の ID を覚える）。いくつもあれば、取り違えるより捨てる
+        //    （目印の画面にはしない：裏のサーバーから来た知らせの目印は、あてにならないため）
+        func norm(_ path: String) -> String { URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path }
+        let cwd = e.cwd.isEmpty ? nil : norm(e.cwd)
+        let inCwd = cwd.map { c in all.filter { $0.2.view.pty.currentDirectory.map(norm) == c } } ?? all
+        return inCwd.count == 1 ? bind(inCwd[0]) : nil
     }
 
     /// AI の様子が変わった：承認待ちはトースト（承認・拒否のボタン付き）、完了は知らせる設定ならトースト
