@@ -14,6 +14,8 @@ final class Pane {
     var running: String?              // いま前面で動いているコマンド
     var startedAt: CFTimeInterval = 0
     var agent: AgentState?            // AI が動いていれば、その様子
+    var remote: RemoteSession?        // ssh などでほかのマシンにつないでいれば、その先
+    var checkedGroup: pid_t = 0       // リモートの接続かを調べた前面のプロセス（同じプロセスなら調べ直さない）
     init(view: TerminalView) { self.view = view }
 }
 
@@ -889,12 +891,17 @@ final class TermWindow: NSObject, NSWindowDelegate {
                 row = AgentListView.Row(kind: a.kind, image: AgentBadge.image(a.kind, config), status: a.status,
                                         label: a.label, text: a.summary, time: a.timeText,
                                         ask: a.status == .approval, pane: pi, labelFace: a.labelFace)
+            } else if let r = p.remote {
+                // ssh などでつないでいる：バッジだけ（つないでいる先は1行目に出ているので）
+                row = AgentListView.Row(kind: nil, image: nil, status: nil, label: "", text: "",
+                                        time: "", ask: false, pane: pi, remote: r.kind)
             } else {
                 // AI がいないタブの2行目は空けておく（フォルダ名は1行目に出ているので）
                 row = AgentListView.Row(kind: nil, image: nil, status: nil, label: "", text: "", time: "", ask: false, pane: pi)
             }
             return AgentListView.Card(icon: icon(for: t.slot, style: .pill), color: tabColor(t), name: t.name,
-                                      active: i == active, split: splitKind(t), row: row)
+                                      active: i == active, split: splitKind(t), row: row,
+                                      remote: t.panes[t.focus].remote != nil)
         }
     }
 
@@ -1045,7 +1052,8 @@ final class TermWindow: NSObject, NSWindowDelegate {
         let colored = mode == "cursor" || mode == "edge" || mode == "icon"
         tabBar.style = style
         tabBar.items = tabs.map { TabBarView.Item(icon: icon(for: $0.slot, style: style), name: $0.name, split: splitKind($0),
-                                                  color: colored ? tabColor($0) : nil, alert: $0.alert) }
+                                                  color: colored ? tabColor($0) : nil, alert: $0.alert,
+                                                  remote: $0.panes[$0.focus].remote != nil) }
         // カーソル・キラキラの色
         for t in tabs {
             for p in t.panes { p.view.tabColor = (mode == "cursor" || mode == "edge") ? tabColor(t) : nil }
@@ -1074,6 +1082,7 @@ final class TermWindow: NSObject, NSWindowDelegate {
             for p in t.panes {
                 let fg = p.view.pty.foregroundCommand
                 updateAgent(t, p, fg)
+                updateRemote(p, fg)
                 if let cmd = fg {
                     if p.running == nil { p.startedAt = now }
                     p.running = cmd
@@ -1094,14 +1103,32 @@ final class TermWindow: NSObject, NSWindowDelegate {
         refreshAgents()
     }
 
-    /// タブ名：操作している画面のシェルがいるフォルダ。何か動いていればそのコマンド名
+    /// 前面のプロセスが ssh などなら、つないでいる先を読む（引数を読むのは、前面のプロセスが替わったときだけ）
+    private func updateRemote(_ p: Pane, _ fg: String?) {
+        guard let name = fg else {
+            p.remote = nil
+            p.checkedGroup = 0
+            return
+        }
+        let pg = p.view.pty.foregroundGroup
+        guard pg != p.checkedGroup else { return }
+        p.checkedGroup = pg
+        p.remote = RemoteSession.detect(name: name, args: p.view.pty.foregroundArgs(limit: 32))
+    }
+
+    /// タブ名：操作している画面のシェルがいるフォルダ。何か動いていればそのコマンド名（ssh などなら、つないでいる先）
     private func refreshNames() {
         var changed = false
         for t in tabs {
             // 前面のコマンドは poll() で調べたものを使う（同じ情報を2回取りにいかない）
             let p = t.panes[t.focus]
-            let n = (p.agent == nil ? p.running : nil) ?? p.view.pty.currentDirectory ?? "shell"
+            let n = p.remote?.host ?? (p.agent == nil ? p.running : nil) ?? p.view.pty.currentDirectory ?? "shell"
             if n != t.name { t.name = n; changed = true }
+            let remote = p.remote != nil
+            if let i = tabs.firstIndex(where: { $0 === t }), i < tabBar.items.count, tabBar.items[i].remote != remote {
+                tabBar.items[i].remote = remote
+                changed = true
+            }
         }
         guard changed else { return }
         for (i, t) in tabs.enumerated() where i < tabBar.items.count { tabBar.items[i].name = t.name }
@@ -1194,6 +1221,22 @@ final class TabBarView: NSView {
         var markColor: NSColor? = nil     // AI の様子の印の色（なければ印なし）
         var markThinking = false          // 考え中（…がゆっくり明滅）
         var markPulse = false             // 承認待ち（アイコンと印が点滅）
+        var remote = false                // ssh などでほかのマシンにつないでいる（名前の前に地球のしるし）
+    }
+
+    /// リモートのしるし（地球）。文字の高さの真ん中にそろえて、ふわんふわんと明滅させる。
+    /// 絵の右の余白ぶん、うしろの空きを詰める（前のアイコンとの空きと、うしろの名前との空きが同じに見えるように）
+    private func remoteMark(color: NSColor, font: NSFont) -> NSAttributedString? {
+        let color = color.withAlphaComponent(color.alphaComponent * RemoteGlow.alpha)
+        let cfg = NSImage.SymbolConfiguration(pointSize: font.pointSize * 0.95, weight: .medium)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+        guard let img = NSImage(systemSymbolName: "globe", accessibilityDescription: "remote")?.withSymbolConfiguration(cfg) else { return nil }
+        let att = NSTextAttachment()
+        att.image = img
+        att.bounds = NSRect(x: 0, y: (font.capHeight - img.size.height) / 2, width: img.size.width, height: img.size.height)
+        let s = NSMutableAttributedString(attachment: att)
+        s.append(NSAttributedString(string: " ", attributes: [.font: font]))
+        return s
     }
 
     /// 分割アイコン（左右なら縦に、上下なら横に仕切った角丸の四角）。文字の高さの真ん中にそろえる
@@ -1211,7 +1254,7 @@ final class TabBarView: NSView {
         att.image = img
         att.bounds = NSRect(x: 0, y: (font.capHeight - img.size.height) / 2, width: img.size.width, height: img.size.height)
         let s = NSMutableAttributedString(attachment: att)
-        s.append(NSAttributedString(string: " ", attributes: [.font: font]))
+        s.append(NSAttributedString(string: " ", attributes: [.font: font, .kern: RemoteGlow.extraGap - RemoteGlow.inset(img.size.width)]))
         return s
     }
 
@@ -1223,7 +1266,7 @@ final class TabBarView: NSView {
 
     /// 光っているタブがあるあいだだけ、ゆっくり明滅させる
     private func updatePulse() {
-        let need = items.contains { $0.alert || $0.markThinking || $0.markPulse } && !isHidden
+        let need = items.contains { $0.alert || $0.markThinking || $0.markPulse || $0.remote } && !isHidden
         if need && pulseTimer == nil {
             let t = Timer(timeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in self?.needsDisplay = true }
             RunLoop.main.add(t, forMode: .common)
@@ -1394,11 +1437,14 @@ final class TabBarView: NSView {
         let it = items[active]
         let font = NSFont.systemFont(ofSize: 10.5)
         let col = fg.withAlphaComponent(0.6)
-        guard let mark = splitMark(it.split, color: col, font: font) else {
+        // 地球のしるしは、薄い名前の文字に合わせず明るく（点滅しても見えるように）
+        let marks = [it.remote ? remoteMark(color: fg.withAlphaComponent(0.95), font: font) : nil, splitMark(it.split, color: col, font: font)].compactMap { $0 }
+        guard !marks.isEmpty else {
             centered(it.name, font: font, color: col, in: line)
             return
         }
-        let str = NSMutableAttributedString(attributedString: mark)
+        let str = NSMutableAttributedString()
+        marks.forEach { str.append($0) }
         str.append(NSAttributedString(string: it.name, attributes: [.font: font, .foregroundColor: col]))
         let para = NSMutableParagraphStyle()
         para.alignment = .center
@@ -1431,7 +1477,14 @@ final class TabBarView: NSView {
             var ic = it.color.map { on ? $0 : $0.withAlphaComponent(0.6) } ?? textCol
             if it.alert && !on { ic = (it.color ?? accent).withAlphaComponent(0.35 + 0.65 * pulse) }
             if it.markPulse, let mc = it.markColor { ic = mc.withAlphaComponent(0.35 + 0.65 * pulse) }
-            str.append(NSAttributedString(string: it.icon + " ", attributes: [.font: font, .foregroundColor: ic]))
+            str.append(NSAttributedString(string: it.icon, attributes: [.font: font, .foregroundColor: ic]))
+            // 地球のしるしが続くときは、アイコンとの空きを少しだけ広げる
+            str.append(NSAttributedString(string: " ", attributes: [.font: font, .kern: it.remote ? RemoteGlow.extraGap : 0]))
+        }
+        // 地球のしるしは、薄い名前の文字に合わせず明るく（承認待ちで点滅しているときは、その色）
+        let globeCol = it.markPulse ? textCol : fg.withAlphaComponent(on ? 1 : 0.85)
+        if it.remote, let mark = remoteMark(color: globeCol, font: font) {
+            str.append(mark)
         }
         if let mark = splitMark(it.split, color: textCol.withAlphaComponent(on ? 0.75 : 0.45), font: font) {
             str.append(mark)

@@ -465,16 +465,19 @@ enum AgentBadge {
     }
 
     /// バッジの幅（名前の長さで変わる）
-    static func width(_ k: AgentKind, image: NSImage?) -> CGFloat {
-        if image != nil { return 14 }
-        return ceil(NSAttributedString(string: k.title, attributes: [.font: font]).size().width) + 10
+    static func width(_ title: String) -> CGFloat {
+        ceil(NSAttributedString(string: title, attributes: [.font: font]).size().width) + 10
     }
 
-    /// バッジを置く欄の幅。どの AI でも同じ幅にして、その右の様子の位置をそろえる
-    static let column: CGFloat = AgentKind.allCases.map { width($0, image: nil) }.max() ?? 40
+    /// バッジを置く欄の幅。どの AI・リモートでも同じ幅にして、その右の様子の位置をそろえる
+    static let column: CGFloat = (AgentKind.allCases.map(\.title) + RemoteKind.allCases.map(\.title)).map(width).max() ?? 40
 
     /// 上下が反転したビューの中に描いて、使った幅を返す
     static func draw(_ k: AgentKind, image: NSImage?, x: CGFloat, midY: CGFloat) -> CGFloat {
+        draw(title: k.title, color: k.badgeColor, image: image, x: x, midY: midY)
+    }
+
+    static func draw(title: String, color col: NSColor, image: NSImage?, x: CGFloat, midY: CGFloat) -> CGFloat {
         if let img = image {
             let s: CGFloat = 14
             let r = NSRect(x: x, y: midY - s / 2, width: s, height: s)
@@ -484,13 +487,12 @@ enum AgentBadge {
             NSGraphicsContext.restoreGraphicsState()
             return s
         }
-        let col = k.badgeColor
-        let str = NSAttributedString(string: k.title, attributes: [.font: font, .foregroundColor: col])
+        let str = NSAttributedString(string: title, attributes: [.font: font, .foregroundColor: col])
         let tw = ceil(str.size().width)
         let r = NSRect(x: x, y: midY - 7, width: tw + 10, height: 14)
         col.withAlphaComponent(0.18).setFill()
         NSBezierPath(roundedRect: r, xRadius: 7, yRadius: 7).fill()
-        AgentText.draw(k.title, font: font, color: col, in: NSRect(x: r.minX + 5, y: r.minY, width: tw + 1, height: r.height))
+        AgentText.draw(title, font: font, color: col, in: NSRect(x: r.minX + 5, y: r.minY, width: tw + 1, height: r.height))
         return r.width
     }
 }
@@ -540,6 +542,7 @@ final class AgentListView: NSView {
         var ask: Bool
         var pane: Int
         var labelFace = ""
+        var remote: RemoteKind? = nil     // ssh などでつないでいる（AI がいないときだけ）
     }
 
     /// タブ1つぶんのカード（いつも2行：タブの名前と、AI の様子かコマンド）
@@ -550,6 +553,7 @@ final class AgentListView: NSView {
         var active: Bool
         var split: TabBarView.Split
         var row: Row
+        var remote = false      // 操作している画面が ssh などでつないでいる（名前の前に地球のしるし）
     }
 
     let style: Style
@@ -730,7 +734,7 @@ final class AgentListView: NSView {
 
     private func updateTimer() {
         let need = window != nil && !isHiddenOrHasHiddenAncestor
-            && cards.contains { $0.row.status == .thinking || $0.row.status == .approval }
+            && cards.contains { $0.row.status == .thinking || $0.row.status == .approval || $0.remote }
         if need && timer == nil {
             let t = Timer(timeInterval: 1.0 / 15.0, repeats: true) { [weak self] _ in self?.needsDisplay = true }
             RunLoop.main.add(t, forMode: .common)
@@ -811,6 +815,7 @@ final class AgentListView: NSView {
         let askCol = AgentStatus.approval.color(palette).withAlphaComponent(0.45 + 0.55 * pulse)
         let iconCol = asking ? askCol : c.color
         let nameFont = NSFont.systemFont(ofSize: 11, weight: c.active ? .semibold : .medium)   // 様子の行（Done など）と同じ大きさ
+        var iconRight = nameRow.minX + Self.iconW / 2      // アイコンの見えている形の右端
         if !c.icon.isEmpty, let ctx = NSGraphicsContext.current?.cgContext {
             // アイコンの記号は形も大きさもまちまちなので、見えている形のまん中を、名前の文字の高さのまん中に合わせる。
             // 文字の並びの基準線（ベースライン）を自分で決めて描く（フォントが替わっても、位置がずれないように）
@@ -827,6 +832,7 @@ final class AgentListView: NSView {
             ctx.textPosition = CGPoint(x: center.x - ink.midX, y: center.y + ink.midY)
             CTLineDraw(line, ctx)
             ctx.restoreGState()
+            iconRight = center.x + ink.width / 2
         }
         var nameRight = nameRow.maxX
         if c.split != .none, let img = Self.splitImage(c.split, color: fg.withAlphaComponent(0.55)) {
@@ -843,8 +849,23 @@ final class AgentListView: NSView {
             text(c.row.time, tf, col.withAlphaComponent(0.85), NSRect(x: nameRight - w, y: nameRow.minY, width: w + 1, height: Self.rowH))
             nameRight -= w + 8
         }
-        text(c.name, nameFont, asking ? askCol : (c.active ? fg : fg.withAlphaComponent(0.75)),
-             NSRect(x: nameRow.minX + Self.iconW + 6, y: nameRow.minY, width: nameRight - nameRow.minX - Self.iconW - 6, height: Self.rowH))
+        var nameX = nameRow.minX + Self.iconW + 6
+        let nameCol = asking ? askCol : (c.active ? fg : fg.withAlphaComponent(0.75))
+        // 地球のしるしは、薄い名前の文字に合わせず明るく（承認待ちで点滅しているときは、その色）
+        let globeCol = asking ? askCol : fg.withAlphaComponent(c.active ? 1 : 0.9)
+        if c.remote, let img = Self.globeImage(color: globeCol.withAlphaComponent(globeCol.alphaComponent * RemoteGlow.alpha)) {
+            // 地球のしるし：名前の文字（大文字の高さ）のまん中にそろえる。
+            // アイコンとの空き・名前との空きを、見えている形どうしで同じ幅にする（絵の左右の余白は引いて測る）
+            let s = img.size
+            let inset = RemoteGlow.inset(s.width)
+            let gap: CGFloat = 6.5
+            let gx = iconRight + gap - inset
+            let cy = AgentText.baseline(nameFont, midY: nameRow.midY) - nameFont.capHeight / 2
+            img.draw(in: NSRect(x: gx, y: cy - s.height / 2, width: s.width, height: s.height),
+                     from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            nameX = gx + s.width - inset + gap
+        }
+        text(c.name, nameFont, nameCol, NSRect(x: nameX, y: nameRow.minY, width: nameRight - nameX, height: Self.rowH))
 
         // 2行目：AI の様子（AI がいなければ、動いているコマンドかフォルダ）
         drawRow(c.row, i, NSRect(x: nameRow.minX, y: nameRow.maxY, width: nameRow.width, height: Self.rowH))
@@ -869,6 +890,9 @@ final class AgentListView: NSView {
         // AI のバッジ（欄の幅はどの AI でも同じ。様子の位置がそろう）
         if let k = row.kind {
             _ = AgentBadge.draw(k, image: row.image, x: x, midY: mid)
+            x += AgentBadge.column + 6
+        } else if let rk = row.remote {
+            _ = AgentBadge.draw(title: rk.title, color: rk.badgeColor, image: nil, x: x, midY: mid)
             x += AgentBadge.column + 6
         }
         // 状態（考え中は弾む点、ほかは色の点）と名前。点の欄も同じ幅にする
@@ -932,6 +956,12 @@ final class AgentListView: NSView {
             fg.withAlphaComponent(0.85).setStroke()
         }
         mark.stroke()
+    }
+
+    static func globeImage(color: NSColor) -> NSImage? {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+        return NSImage(systemSymbolName: "globe", accessibilityDescription: "remote")?.withSymbolConfiguration(cfg)
     }
 
     static func splitImage(_ kind: TabBarView.Split, color: NSColor) -> NSImage? {

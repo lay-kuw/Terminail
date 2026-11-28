@@ -107,6 +107,7 @@ To start it at login, add it in System Settings → General → Login Items.
 <summary><b>✦ Tabs</b></summary>
 
 - A tab is named after the shell's current folder (`~` for home). While a command runs, it shows the command's name instead
+- Logged in to another machine with `ssh`, `mosh`, `telnet` or `et`? The tab shows the host name with a 🌐 mark, and in AI mode the card shows the 🌐 mark too, plus an SSH / Mosh / Telnet / ET badge
 - The tab bar hides when there's only one tab (`tab-bar = always` keeps it visible)
 - `tab-style = pill` (default): round tabs with an icon and a name, to the right of the traffic lights
 - `tab-style = dots`: icons lined up in the middle of the traffic-light row, with the current tab's name below
@@ -436,6 +437,7 @@ Every time you edit something in `Sources/`, it rebuilds and relaunches by itsel
 │   ├── ScrollGlow.swift    Gliding-light scrollbar, back-to-newest button
 │   ├── Toast.swift         Toasts ("long command finished", "an agent needs you")
 │   ├── Agents.swift        AI agents: spotting them, hooks, the AI mode list, peek
+│   ├── Remote.swift        Spotting ssh / mosh / telnet / et sessions and where they connect
 │   ├── Config.swift        Config file (conf format)
 │   └── Themes.swift        Color themes
 ├── Resources/AppIcon.png   App icon (1024×1024)

@@ -200,8 +200,18 @@ extension PTY {
         return name.isEmpty ? nil : name
     }
 
+    /// 前面のプロセスのグループの番号。シェル自身が前面にいるときは 0
+    var foregroundGroup: pid_t {
+        guard fd >= 0, pid > 0 else { return 0 }
+        let pg = tcgetpgrp(fd)
+        return pg > 0 && pg != pid ? pg : 0
+    }
+
     /// 前面のプロセスの引数（先頭の4つまで）。node で動く AI を、スクリプトの名前で見分けるのに使う
-    var foregroundArgs: [String] {
+    var foregroundArgs: [String] { foregroundArgs(limit: 4) }
+
+    /// 前面のプロセスの引数（先頭の limit 個まで）
+    func foregroundArgs(limit: Int) -> [String] {
         guard fd >= 0, pid > 0 else { return [] }
         let pg = tcgetpgrp(fd)
         guard pg > 0, pg != pid else { return [] }
@@ -217,7 +227,7 @@ extension PTY {
         while i < size && buf[i] == 0 { i += 1 }
         var args: [String] = []
         var start = i
-        while i < size && args.count < min(argc, 4) {
+        while i < size && args.count < min(argc, limit) {
             if buf[i] == 0 {
                 args.append(String(decoding: buf[start..<i], as: UTF8.self))
                 start = i + 1
