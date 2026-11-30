@@ -54,6 +54,10 @@
 - **🇯🇵 Japanese input**: full IME support, with Menlo + Hiragino as the default fonts
 - **⚡ Light**: almost nothing runs while idle. Only the lines that changed are redrawn
 
+<p align="center">
+  <img src="Resources/ai-agent.gif" width="800" alt="AI mode: tab cards on the left show each agent thinking, waiting for you, or connected over SSH">
+</p>
+
 ## 🍓 Requirements
 
 - macOS 13 or later
