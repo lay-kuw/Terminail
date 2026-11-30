@@ -62,6 +62,11 @@ final class Terminal {
     private(set) var sgrMouse = false
     /// アプリが DECSCUSR（CSI Ps SP q）で頼んだカーソルの形。0 = 設定ファイルのまま、1〜2 ブロック、3〜4 下線、5〜6 縦棒
     private(set) var cursorShape = 0
+    /// キーの知らせ方（kitty keyboard protocol）の積み重ね。ふつうの画面と全画面（vim など）で別々に持つ
+    private var keyStackMain: [Int] = []
+    private var keyStackAlt: [Int] = []
+    /// いまアプリが頼んでいるキーの知らせ方（0 なら昔ながらの送り方）
+    var keyFlags: Int { (isAlt ? keyStackAlt : keyStackMain).last ?? 0 }
     private var autowrap = true
     private var lastChar: UInt32 = 32
 
@@ -556,6 +561,7 @@ final class Terminal {
     private func p0(_ i: Int) -> Int { i < params.count && params[i] >= 0 ? params[i] : 0 }
 
     private func dispatch(_ f: UInt8) {
+        if f == 0x75 && priv != 0 && inter == 0 { keyProtocol(); return }   // kitty keyboard protocol（CSI ? u / > u / < u / = u）
         if priv == 0x3F { // ?
             if inter == 0x24 && f == 0x70 { reportMode(p0(0)); return }   // DECRQM（? Ps $ p）：モードの状態を答える
             if f == 0x68 || f == 0x6C { for m in params where m >= 0 { privMode(m, f == 0x68) } }
@@ -904,8 +910,35 @@ final class Terminal {
         wrapPending = false
     }
 
+    /// kitty keyboard protocol：アプリが Shift+Enter などを見分けられる送り方を頼んでくる。
+    ///   CSI ? u 問い合わせ / CSI > 値 u 積む / CSI < 数 u 外す / CSI = 値 ; 方法 u いまの値を変える
+    private func keyProtocol() {
+        var stack = isAlt ? keyStackAlt : keyStackMain
+        switch priv {
+        case 0x3F: onResponse?("\u{1b}[?\(keyFlags)u")
+        case 0x3E:
+            stack.append(p0(0) & 0x1F)
+            if stack.count > 16 { stack.removeFirst() }
+        case 0x3C: stack.removeLast(min(stack.count, p(0)))
+        case 0x3D:
+            let v = p0(0) & 0x1F
+            let now = stack.last ?? 0
+            let next: Int
+            switch p(1) {
+            case 2: next = now | v
+            case 3: next = now & ~v
+            default: next = v
+            }
+            if stack.isEmpty { stack.append(next) } else { stack[stack.count - 1] = next }
+        default: break
+        }
+        if isAlt { keyStackAlt = stack } else { keyStackMain = stack }
+    }
+
     private func reset() {
         softReset()
+        keyStackMain = []
+        keyStackAlt = []
         hiddenBelow = []
         screen = (0..<rows).map { _ in Array(repeating: Cell(), count: cols) }
         savedMain = nil

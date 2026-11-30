@@ -1239,12 +1239,23 @@ final class TerminalView: NSView, NSTextInputClient {
         pty.isPasswordMode ? nil : super.inputContext
     }
 
+    /// Shift+Enter：AI の入力欄で改行できるように送る。
+    ///   アプリが kitty keyboard protocol を頼んでいれば、その形（CSI 13;2 u）。
+    ///   頼んでいなくても前面が AI なら Esc+Enter（Claude Code などは、これを改行として受け取る）。ほかはふつうの Enter
+    private func shiftEnter() -> String {
+        // シェルが前にいるときはふつうの Enter（AI が設定を戻さずに落ちても、シェルに変な文字を送らないように）
+        guard let name = pty.foregroundCommand else { return "\r" }
+        if term.keyFlags != 0 { return "\u{1b}[13;2u" }
+        if AgentKind.detect(name: name, args: pty.foregroundArgs) != nil { return "\u{1b}\r" }
+        return "\r"
+    }
+
     private func special(_ e: NSEvent) -> String? {
         let m = e.modifierFlags
         let alt = m.contains(.option)
         let ss = term.appCursor ? "\u{1b}O" : "\u{1b}["
         switch e.keyCode {
-        case 36, 76: return "\r"
+        case 36, 76: return m.contains(.shift) ? shiftEnter() : "\r"
         case 51: return alt ? "\u{1b}\u{7f}" : "\u{7f}"
         case 117: return "\u{1b}[3~"
         case 48: return m.contains(.shift) ? "\u{1b}[Z" : "\t"
