@@ -1081,6 +1081,7 @@ final class TermWindow: NSObject, NSWindowDelegate {
         for (i, t) in tabs.enumerated() {
             for p in t.panes {
                 let fg = p.view.pty.foregroundCommand
+                p.view.checkInputOwner()
                 updateAgent(t, p, fg)
                 updateRemote(p, fg)
                 if let cmd = fg {

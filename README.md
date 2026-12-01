@@ -86,7 +86,7 @@ To start it at login, add it in System Settings → General → Login Items.
 | New window | `⌘N` |
 | New tab | `⌘T` |
 | Split a tab / flip the split | `⌘W` (splits in two; press again to swap side-by-side ⇄ stacked. Not in AI mode) |
-| AI mode on / off | `⌘\` (`⌘¥` on a Japanese keyboard), or Window → AI Mode |
+| AI mode on / off (this window) | `⌘\` (`⌘¥` on a Japanese keyboard), or Window → AI Mode |
 | Peek at every agent (AI mode) | `⌘L` (arrow keys to move, `Return` to jump, `Esc` to close) |
 | Next / previous pane or tab | `⌘]` / `⌘[` (goes through each pane, then on to the next tab. Clicking works too) |
 | Close a pane or tab | `exit` (closes just that pane when split, or the tab when it's the only one) |
@@ -142,6 +142,7 @@ To start it at login, add it in System Settings → General → Login Items.
 <summary><b>🤖 AI mode</b></summary>
 
 - `⌘\` switches between the normal layout and AI mode. In AI mode your tabs line up on the left, and the terminal sits to the right of them, looking just the same as usual
+- Each window has its own mode: `⌘\` switches only the window in front. `agent-mode = true` in the config makes Terminail start, and every new window open, in AI mode
 - Each tab card shows its icon and folder, which AI is running (Claude, Codex or Antigravity), and what it is up to. While an agent is thinking, the card also counts how long it has been thinking
 - Statuses: **Hello World ₍ᐢ. .ᐢ₎♡** (just started), **Thinking** (bouncing dots), **Needs you** (the tab glows light purple with a little sparkle, waiting for your OK), **Your turn**, **Done** (with a little sparkle), **Error**
 - When an agent asks for permission, ✓ / ✕ buttons show up on its card. ✓ presses Enter (the option it already has selected, normally "yes, just this once") and ✕ presses Esc. There is no "always allow" button on purpose
@@ -149,6 +150,8 @@ To start it at login, add it in System Settings → General → Login Items.
 - In AI mode, `⌘L` peeks at every agent in a bigger glass panel. Click a card, or move with the arrow keys and press `Return`, to jump to that tab
 - In the normal layout, tabs still get a small mark: bouncing dots while thinking, a pulsing dot and glowing icon when an agent needs you
 - If an agent needs you while you are looking elsewhere, a toast with **Approve** / **Deny** pops up, and the Dock icon shows how many are waiting
+- `notify-approval` picks how you're asked: `toast` (default), `system` (a macOS notification with **Approve** / **Deny** buttons), or both (`toast, system`). Once you answer in Terminail, or the agent moves on, the notification goes away by itself
+  - To keep the buttons visible, set Terminail's notifications to **Alerts** in System Settings → Notifications → Terminail (with **Banners**, hover over the notification and open **Options**)
 - Closing the last window (red button or `exit` in the last tab) quits Terminail completely, stopping any running agents. `⌘Q` asks before stopping running agents
 - **Which AI**: Terminail looks at the program running in each pane: `claude`, `codex` and `agy` (Antigravity CLI)
 - **Hooks**: the first time you turn on AI mode, Terminail asks to add small hooks to those tools' settings (`~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.gemini/config/hooks.json`). Your other settings stay as they are, and the original file is saved next to it as `*.terminail-backup`. With hooks, Terminail knows the moment an agent is thinking, done or needs you. Without them, it reads the screen instead. Codex asks you once to trust the new hooks (`/hooks`)
@@ -316,7 +319,8 @@ tab-colors = edge
 split-direction = left-right
 
 # AI mode (⌘\): tabs line up on the left and show what each AI agent is doing
-# (Claude Code, Codex, Antigravity CLI). Start in AI mode?
+# (Claude Code, Codex, Antigravity CLI). ⌘\ switches only the window in front.
+# Should Terminail start, and each new window (⌘N) open, in AI mode?
 agent-mode = false
 # Your own icon for each agent (an image file). Leave empty for the built-in name badges
 # agent-icon-claude = ~/Pictures/claude.png
@@ -329,6 +333,9 @@ agent-mode = false
 notify = toast, dock, tab
 # How many seconds counts as "long"
 notify-after = 10
+# Tell you when an AI agent is waiting for your OK, with Approve / Deny buttons
+# toast (small, top right) / system (macOS notification) / off. Combine them if you like
+notify-approval = toast
 
 # The cursor gently breathes when you leave it alone: breathe / off
 idle-effect = breathe

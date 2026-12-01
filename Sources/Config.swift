@@ -117,6 +117,8 @@ final class Config {
                 }
             case "notify":          // notify = toast, system, dock, tab
                 out["notify.style"] = val.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            case "notify-approval":  // notify-approval = toast, system
+                out["notify.approval"] = val.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             case "notify-ignore":
                 out["notify.ignore"] = val.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             case "tab-icon-list":   // tab-icon-list = ★, ☆, ♠
@@ -226,7 +228,8 @@ final class Config {
     split-direction = left-right
 
     # AI mode (⌘\\): tabs line up on the left and show what each AI agent is doing
-    # (Claude Code, Codex, Antigravity CLI). Start in AI mode?
+    # (Claude Code, Codex, Antigravity CLI). ⌘\\ switches only the window in front.
+    # Should Terminail start, and each new window (⌘N) open, in AI mode?
     agent-mode = false
     # Your own icon for each agent (an image file). Leave empty for the built-in name badges
     # agent-icon-claude = ~/Pictures/claude.png
@@ -239,6 +242,9 @@ final class Config {
     notify = toast, dock, tab
     # How many seconds counts as "long"
     notify-after = 10
+    # Tell you when an AI agent is waiting for your OK, with Approve / Deny buttons
+    # toast (small, top right) / system (macOS notification) / off. Combine them if you like
+    notify-approval = toast
 
     # The cursor gently breathes when you leave it alone: breathe / off
     idle-effect = breathe
@@ -303,6 +309,7 @@ final class Config {
     smooth-scroll = true
     notify = toast, dock, tab
     notify-after = 10
+    notify-approval = toast
     notify-ignore = vim, nvim, vi, nano, emacs, less, more, man, top, htop, btop, ssh, mosh, tmux, screen
     idle-effect = breathe
     idle-after = 1

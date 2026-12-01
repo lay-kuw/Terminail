@@ -56,8 +56,10 @@ final class Terminal {
     private(set) var cursorVisible = true
     private(set) var appCursor = false
     private(set) var bracketedPaste = false
-    /// アプリがマウスの操作を受け取りたがっている（1000/1002/1003）。ホイールはアプリに送る
-    private(set) var mouseTracking = false
+    /// アプリが頼んだマウスの知らせ方。0 = なし、1000 = 押す・離す、1002 = ＋押したままの移動、1003 = ＋すべての移動
+    private(set) var mouseMode = 0
+    /// アプリがマウスの操作を受け取りたがっている（1000/1002/1003）。クリックもホイールもアプリに送る
+    var mouseTracking: Bool { mouseMode != 0 }
     /// マウスの知らせを SGR の形（1006）で送る
     private(set) var sgrMouse = false
     /// アプリが DECSCUSR（CSI Ps SP q）で頼んだカーソルの形。0 = 設定ファイルのまま、1〜2 ブロック、3〜4 下線、5〜6 縦棒
@@ -72,6 +74,22 @@ final class Terminal {
 
     var onBell: (() -> Void)?
     var onResponse: ((String) -> Void)?
+    /// アプリが OSC 52 でクリップボードに入れたい文字（空ならクリップボードを空にする）
+    var onClipboard: ((String) -> Void)?
+    /// アプリがマウスやキーの特別な送り方を頼んだ（頼んだアプリを覚えておくため）
+    var onInputModes: (() -> Void)?
+
+    /// アプリが頼んでいる、マウスとキーの特別な送り方
+    var hasInputModes: Bool { mouseMode != 0 || !keyStackMain.isEmpty || !keyStackAlt.isEmpty }
+
+    /// 頼んだアプリが後片付けをせずに終わったとき（ssh が切れたなど）、マウスとキーの送り方をふつうに戻す。
+    /// 戻さないと、シェルにマウスの動きやキーの合図がそのまま文字として流れ込む
+    func resetInputModes() {
+        mouseMode = 0
+        sgrMouse = false
+        keyStackMain = []
+        keyStackAlt = []
+    }
     /// XTVERSION（CSI > q）で答える名前とバージョン
     var version = "Terminail"
     /// 色の問い合わせ（OSC 10 文字 / 11 背景 / 12 カーソル）に答える色。nil なら答えない
@@ -246,6 +264,17 @@ final class Terminal {
             if r != b.0 && !wrapped { out += "\n" }
         }
         return out
+    }
+
+    /// 矩形選択の文字列。各行の同じ列の範囲だけを取り出し、行ごとに改行する（枠線の内側だけをコピーできる）
+    func rectText(rows: ClosedRange<Int>, cols: ClosedRange<Int>) -> String {
+        rows.map { r -> String in
+            guard let ln = line(r) else { return "" }
+            var c0 = cols.lowerBound
+            // 全角文字の右半分から始まっていたら、その文字ごと入れる
+            if c0 > 0, c0 < ln.count, ln[c0].attr & A.wideCont != 0 { c0 -= 1 }
+            return Terminal.rowText(ln, from: c0, to: cols.upperBound, trim: true)
+        }.joined(separator: "\n")
     }
 
     func resize(cols nc: Int, rows nr: Int) {
@@ -477,7 +506,13 @@ final class Terminal {
         case .str:
             if b == 0x1B { state = .strEsc }
             else if b == 0x07 { state = .ground; if inOSC { osc(bel: true) } }
-            else if inOSC && oscBuf.count < 64 { oscBuf.append(b) }   // 問い合わせは短いので、長い文字列は途中まで
+            else if inOSC {
+                // 問い合わせは短いので、長い文字列は途中まで。OSC 52（コピー）だけは長くても全部受け取る（上限 8MB）
+                if oscBuf.count < 64 { oscBuf.append(b) }
+                else if oscBuf.starts(with: [0x35, 0x32, 0x3B]) {
+                    if oscBuf.count < 8 << 20 { oscBuf.append(b) } else { inOSC = false }
+                }
+            }
         case .strEsc:
             if b == 0x5C { state = .ground; if inOSC { osc(bel: false) } } else { inOSC = false; state = .esc; esc(b) }
         }
@@ -622,16 +657,33 @@ final class Terminal {
         case 25: on = cursorVisible
         case 47, 1047, 1049: on = isAlt
         case 2004: on = bracketedPaste
-        case 1000, 1002, 1003: on = mouseTracking
+        case 1000, 1002, 1003: on = mouseMode == m
         case 1006: on = sgrMouse
         default: on = nil
         }
         onResponse?("\u{1b}[?\(m);\(on.map { $0 ? 1 : 2 } ?? 0)$y")
     }
 
+    /// OSC 52 ; 宛先 ; base64：アプリ（ssh の先の vim や tmux など）からのコピーをクリップボードに入れる。
+    /// 宛先は c / p / s / 空 を同じクリップボードとして扱う。「?」（読み出し）は、中身を盗み見られないよう答えない
+    private func clipboard() {
+        let rest = oscBuf.dropFirst(3)
+        guard let semi = rest.firstIndex(of: 0x3B) else { return }
+        let target = rest[rest.startIndex..<semi]
+        guard target.allSatisfy({ [0x63, 0x70, 0x73, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37].contains($0) }) else { return }
+        let payload = rest[rest.index(after: semi)...].filter { $0 != 0x0A && $0 != 0x0D && $0 != 0x20 }
+        if payload == [0x3F] { return }
+        var b64 = String(decoding: payload, as: UTF8.self)
+        b64 += String(repeating: "=", count: (4 - b64.count % 4) % 4)
+        guard let data = Data(base64Encoded: b64),
+              let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else { return }
+        onClipboard?(text)
+    }
+
     /// OSC 10 / 11 / 12 の「?」（文字・背景・カーソルの色の問い合わせ）に、問い合わせと同じ終わり方で答える
     private func osc(bel: Bool) {
         inOSC = false
+        if oscBuf.starts(with: [0x35, 0x32, 0x3B]) { clipboard(); return }
         guard let s = String(bytes: oscBuf, encoding: .utf8) else { return }
         let parts = s.split(separator: ";", omittingEmptySubsequences: false)
         guard parts.count == 2, parts[1] == "?", let code = Int(parts[0]), (10...12).contains(code),
@@ -649,7 +701,8 @@ final class Terminal {
         case 1049:
             if on { saveCursor(); enterAlt() } else { exitAlt(); restoreCursor() }
         case 2004: bracketedPaste = on
-        case 1000, 1002, 1003: mouseTracking = on
+        case 1000, 1002, 1003:
+            if on { mouseMode = m; onInputModes?() } else if mouseMode == m { mouseMode = 0 }
         case 1006: sgrMouse = on
         default: break
         }
@@ -933,6 +986,7 @@ final class Terminal {
         default: break
         }
         if isAlt { keyStackAlt = stack } else { keyStackMain = stack }
+        if !stack.isEmpty { onInputModes?() }
     }
 
     private func reset() {
@@ -945,7 +999,7 @@ final class Terminal {
         cx = 0
         cy = 0
         bracketedPaste = false
-        mouseTracking = false
+        mouseMode = 0
         sgrMouse = false
         cursorShape = 0
         state = .ground

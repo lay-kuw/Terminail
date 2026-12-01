@@ -258,6 +258,8 @@ final class TerminalView: NSView, NSTextInputClient {
     private var marked = NSAttributedString()
     private var selA: (Int, Int)?
     private var selB: (Int, Int)?
+    /// Option を押しながらドラッグした矩形選択（行をまたいでも、同じ列の範囲だけを選ぶ）
+    private var selRect = false
     private var scrollAccum: CGFloat = 0
 
     private static let defBgAsFg: UInt32 = 0xF000_0001
@@ -358,6 +360,14 @@ final class TerminalView: NSView, NSTextInputClient {
         super.init(frame: frame)
         term.onBell = { [weak self] in self?.onBell?() }
         term.onResponse = { [weak self] s in self?.pty.write(s) }
+        term.onClipboard = { text in
+            NSPasteboard.general.clearContents()
+            if !text.isEmpty { NSPasteboard.general.setString(text, forType: .string) }
+        }
+        term.onInputModes = { [weak self] in
+            guard let self else { return }
+            self.inputOwner = self.pty.foregroundGroup
+        }
         let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
         term.version = "Terminail \(ver)"
         term.colorFor = { [weak self] code in
@@ -406,24 +416,60 @@ final class TerminalView: NSView, NSTextInputClient {
 
     // MARK: - 設定
 
+    /// フォントを名前で探す。PostScript 名（SymbolsNFM）、「Hiragino Sans W4」のような書き方、ファミリー名のどれでもいい
+    static func findFont(_ name: String, size: CGFloat) -> NSFont? {
+        func lookup() -> NSFont? {
+            NSFont(name: name, size: size)
+                ?? NSFont(name: name.replacingOccurrences(of: " W", with: "-W").replacingOccurrences(of: " ", with: ""), size: size)
+                ?? NSFontManager.shared.font(withFamily: name, traits: [], weight: 5, size: size)
+        }
+        if let f = lookup() { return f }
+        // ~/Library/Fonts に置いただけで、macOS にまだ登録されていないフォントもある（Nerd Font を入れた直後など）。
+        // そのときはフォントのファイルを探して、このアプリの中だけで使えるようにする
+        guard registerFontFile(named: name) else { return nil }
+        return lookup()
+    }
+
+    private static var registeredFonts = Set<String>()
+
+    private static func registerFontFile(named name: String) -> Bool {
+        let key = name.lowercased()
+        let squash = { (s: String) in s.lowercased().replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "-", with: "") }
+        let dirs = [(NSHomeDirectory() as NSString).appendingPathComponent("Library/Fonts"), "/Library/Fonts"]
+        let fm = FileManager.default
+        for dir in dirs {
+            guard let files = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for file in files.sorted() {
+                let ext = (file as NSString).pathExtension.lowercased()
+                guard ["ttf", "otf", "ttc", "otc"].contains(ext) else { continue }
+                let url = URL(fileURLWithPath: (dir as NSString).appendingPathComponent(file))
+                guard let ds = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor] else { continue }
+                let hit = ds.contains { d in
+                    [kCTFontFamilyNameAttribute, kCTFontNameAttribute, kCTFontDisplayNameAttribute].contains { attr in
+                        guard let v = CTFontDescriptorCopyAttribute(d, attr) as? String else { return false }
+                        return v.lowercased() == key || squash(v) == squash(name)
+                    }
+                }
+                guard hit, !registeredFonts.contains(url.path) else { continue }
+                registeredFonts.insert(url.path)
+                CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+                return true
+            }
+        }
+        return false
+    }
+
     func apply(_ c: Config) {
         config = c
         let size = max(6, min(72, CGFloat(c.double("font.size")) + fontDelta))
         let fam = c.string("font.family")
-        font = NSFont(name: fam, size: size)
-            ?? NSFontManager.shared.font(withFamily: fam, traits: [], weight: 5, size: size)
-            ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        font = Self.findFont(fam, size: size) ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
         let fm = NSFontManager.shared
         // 日本語などメインのフォントにない文字は fallback のフォントで描く（2つ目の font-family）
         var names = c.strings("font.fallback")
         let one = c.string("font.fallback")
         if !one.isEmpty { names.append(one) }
-        let fallbacks: [NSFontDescriptor] = names.compactMap { n in
-            (NSFont(name: n, size: size)
-                ?? NSFont(name: n.replacingOccurrences(of: " W", with: "-W").replacingOccurrences(of: " ", with: ""), size: size)
-                ?? fm.font(withFamily: n, traits: [], weight: 5, size: size))?   // 「Symbols Nerd Font Mono」のようなファミリー名
-                .fontDescriptor
-        }
+        let fallbacks: [NSFontDescriptor] = names.compactMap { Self.findFont($0, size: size)?.fontDescriptor }
         func withFallback(_ f: NSFont) -> NSFont {
             guard !fallbacks.isEmpty else { return f }
             return NSFont(descriptor: f.fontDescriptor.addingAttributes([.cascadeList: fallbacks]), size: f.pointSize) ?? f
@@ -1013,8 +1059,8 @@ final class TerminalView: NSView, NSTextInputClient {
 
         // 選択範囲
         if let s = sel, absRow >= s.0.0, absRow <= s.1.0 {
-            let c0 = absRow == s.0.0 ? s.0.1 : 0
-            let c1 = min(absRow == s.1.0 ? s.1.1 : n - 1, n - 1)
+            let c0 = selRect || absRow == s.0.0 ? s.0.1 : 0
+            let c1 = min(selRect || absRow == s.1.0 ? s.1.1 : n - 1, n - 1)
             if c1 >= c0 {
                 ctx.setFillColor(selColor)
                 ctx.fill(CGRect(x: gx + CGFloat(c0) * cellW, y: y, width: CGFloat(c1 - c0 + 1) * cellW, height: cellH))
@@ -1214,8 +1260,8 @@ final class TerminalView: NSView, NSTextInputClient {
                 return
             }
             if m.contains(.control) {
-                if let ign = e.charactersIgnoringModifiers, ign == " " || ign == "@" || ign == "2" {
-                    send("\u{0}")
+                if let ign = e.charactersIgnoringModifiers, let c = Self.ctrlCode(ign) {
+                    send(c)
                     return
                 }
                 if let ch = e.characters, !ch.isEmpty { send(ch); return }
@@ -1232,6 +1278,27 @@ final class TerminalView: NSView, NSTextInputClient {
             return
         }
         interpretKeyEvents([e])
+    }
+
+    /// Ctrl+キーで送る制御文字。キーボードの配列（JIS など）によって macOS が返す文字がずれるので、キーの文字から自分で決める
+    static func ctrlCode(_ ign: String) -> String? {
+        guard ign.unicodeScalars.count == 1, let u = ign.unicodeScalars.first else { return nil }
+        let v = u.value
+        switch v {
+        case 0x61...0x7a: return String(UnicodeScalar(UInt8(v - 0x60)))   // a〜z
+        case 0x41...0x5a: return String(UnicodeScalar(UInt8(v - 0x40)))   // A〜Z（Shift つき）
+        default: break
+        }
+        switch ign {
+        case " ", "@", "2", "`": return "\u{0}"
+        case "[", "3", "{": return "\u{1b}"
+        case "\\", "4", "|", "¥": return "\u{1c}"
+        case "]", "5", "}": return "\u{1d}"
+        case "^", "6", "~": return "\u{1e}"
+        case "/", "-", "_", "7", "?": return "\u{1f}"
+        case "8": return "\u{7f}"
+        default: return nil
+        }
     }
 
     /// パスワード入力中は日本語入力（IME）をこのビューで使わせない。変換の学習にパスワードが残らないように
@@ -1340,6 +1407,7 @@ final class TerminalView: NSView, NSTextInputClient {
 
     private func orderedSel() -> ((Int, Int), (Int, Int))? {
         guard let a = selA, let b = selB else { return nil }
+        if selRect { return ((min(a.0, b.0), min(a.1, b.1)), (max(a.0, b.0), max(a.1, b.1))) }
         return (a.0 < b.0 || (a.0 == b.0 && a.1 <= b.1)) ? (a, b) : (b, a)
     }
 
@@ -1348,13 +1416,16 @@ final class TerminalView: NSView, NSTextInputClient {
         let p = convert(e.locationInWindow, from: nil)
         if p.y < topPad - 6 { window?.performDrag(with: e); return }   // 上の余白でウィンドウ移動
         window?.makeFirstResponder(self)
+        if reportsMouse(e) { pressMouse(0, e); return }
         let pos = cellAt(e)
+        selRect = e.clickCount < 2 && e.modifierFlags.contains(.option)
         if e.clickCount == 2 { selectWord(at: pos) } else { selA = pos; selB = nil }
         dragPoint = p
         needsDisplay = true
     }
 
     override func mouseDragged(with e: NSEvent) {
+        if heldButton != nil { dragMouse(e); return }
         guard selA != nil else { return }
         let p = convert(e.locationInWindow, from: nil)
         dragPoint = p
@@ -1425,6 +1496,7 @@ final class TerminalView: NSView, NSTextInputClient {
     }
 
     override func mouseUp(with e: NSEvent) {
+        if heldButton == 0 { releaseMouse(e); return }
         dragPoint = nil
         stopDragScroll()
         if e.clickCount < 2 {
@@ -1432,6 +1504,122 @@ final class TerminalView: NSView, NSTextInputClient {
             if selB == nil { selA = nil }
         }
         needsDisplay = true
+    }
+
+    // MARK: - マウスの操作をアプリに送る（1000/1002/1003、1006）
+    //
+    // アプリがマウスを頼んでいるときは、クリック・ドラッグ・離したことをそのアプリに送る
+    // （lazygit や vim でクリックして選べるように）。Shift か Option を押しながらなら、今までどおり文字の選択になる
+
+    private var heldButton: Int?             // アプリに「押した」と送ったボタン（0 左、1 真ん中、2 右）
+    private var lastMouseCell: (Int, Int)?   // 最後に送った場所。同じマスの中の動きは送らない
+    private var moveTracking: NSTrackingArea?
+
+    private func reportsMouse(_ e: NSEvent) -> Bool {
+        checkInputOwner()
+        return term.mouseTracking && ownerInFront && e.modifierFlags.intersection([.shift, .option]).isEmpty
+    }
+
+    /// マウスやキーの特別な送り方を頼んだアプリ（の前面のグループ。シェル自身なら 0）
+    private var inputOwner: pid_t?
+
+    /// 頼んだアプリが前面からいなくなっていたら、送り方をふつうに戻す。
+    /// ssh が切れたときなど、アプリが後片付けできずに終わると、シェルにマウスの合図が大量に流れ込むのを防ぐ
+    func checkInputOwner() {
+        guard let owner = inputOwner, term.hasInputModes else { inputOwner = nil; return }
+        let fg = pty.foregroundGroup
+        guard fg != owner else { return }
+        // 前面が変わった。頼んだアプリが終わっていれば戻す（Ctrl+Z で止めただけなら、戻ってくるまで待つ）
+        if owner != 0 && kill(-owner, 0) != 0 {
+            term.resetInputModes()
+            inputOwner = nil
+            heldButton = nil
+            lastMouseCell = nil
+        }
+    }
+
+    /// マウスのいるマス（1 から数える。列, 行）
+    private func mouseCell(_ e: NSEvent) -> (Int, Int) {
+        let p = convert(e.locationInWindow, from: nil)
+        let row = max(1, min(term.rows, Int(floor((p.y - gy + shiftUp) / cellH)) + 1))
+        let col = max(1, min(term.cols, Int(floor((p.x - gx) / cellW)) + 1))
+        return (col, row)
+    }
+
+    /// いま前面にいるのが、マウスを頼んだアプリか
+    private var ownerInFront: Bool { inputOwner.map { $0 == pty.foregroundGroup } ?? true }
+
+    private func mouseReport(_ button: Int, _ col: Int, _ row: Int, release: Bool, _ e: NSEvent) -> String {
+        var b = button
+        if e.modifierFlags.contains(.control) { b += 16 }
+        if term.sgrMouse { return "\u{1b}[<\(b);\(col);\(row)" + (release ? "m" : "M") }
+        // 古い形は、離したときボタンを区別できない（3 と送る）。位置は 223 まで
+        if release { b = (b & ~3) | 3 }
+        func ch(_ v: Int) -> String { String(UnicodeScalar(UInt8(min(255, 32 + v)))) }
+        return "\u{1b}[M" + ch(b) + ch(min(223, col)) + ch(min(223, row))
+    }
+
+    private func pressMouse(_ button: Int, _ e: NSEvent) {
+        if selA != nil { selA = nil; selB = nil; needsDisplay = true }
+        if viewOffset != 0 { viewOffset = 0; needsDisplay = true }
+        let (col, row) = mouseCell(e)
+        heldButton = button
+        lastMouseCell = (col, row)
+        pty.write(mouseReport(button, col, row, release: false, e))
+    }
+
+    private func dragMouse(_ e: NSEvent) {
+        guard let b = heldButton, term.mouseMode == 1002 || term.mouseMode == 1003 else { return }
+        let (col, row) = mouseCell(e)
+        if let l = lastMouseCell, l == (col, row) { return }
+        lastMouseCell = (col, row)
+        pty.write(mouseReport(32 + b, col, row, release: false, e))
+    }
+
+    private func releaseMouse(_ e: NSEvent) {
+        guard let b = heldButton else { return }
+        heldButton = nil
+        lastMouseCell = nil
+        guard term.mouseTracking else { return }
+        let (col, row) = mouseCell(e)
+        pty.write(mouseReport(b, col, row, release: true, e))
+    }
+
+    override func rightMouseDown(with e: NSEvent) {
+        if reportsMouse(e) { window?.makeFirstResponder(self); pressMouse(2, e) } else { super.rightMouseDown(with: e) }
+    }
+    override func rightMouseDragged(with e: NSEvent) {
+        if heldButton == 2 { dragMouse(e) } else { super.rightMouseDragged(with: e) }
+    }
+    override func rightMouseUp(with e: NSEvent) {
+        if heldButton == 2 { releaseMouse(e) } else { super.rightMouseUp(with: e) }
+    }
+    override func otherMouseDown(with e: NSEvent) {
+        if e.buttonNumber == 2, reportsMouse(e) { window?.makeFirstResponder(self); pressMouse(1, e) } else { super.otherMouseDown(with: e) }
+    }
+    override func otherMouseDragged(with e: NSEvent) {
+        if heldButton == 1 { dragMouse(e) } else { super.otherMouseDragged(with: e) }
+    }
+    override func otherMouseUp(with e: NSEvent) {
+        if heldButton == 1 { releaseMouse(e) } else { super.otherMouseUp(with: e) }
+    }
+
+    /// 1003 のときは、ボタンを押していない移動も送る
+    override func mouseMoved(with e: NSEvent) {
+        guard heldButton == nil, term.mouseMode == 1003, reportsMouse(e),
+              bounds.contains(convert(e.locationInWindow, from: nil)) else { super.mouseMoved(with: e); return }
+        let (col, row) = mouseCell(e)
+        if let l = lastMouseCell, l == (col, row) { return }
+        lastMouseCell = (col, row)
+        pty.write(mouseReport(35, col, row, release: false, e))
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = moveTracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(t)
+        moveTracking = t
     }
 
     private func selectWord(at p: (Int, Int)) {
@@ -1453,19 +1641,15 @@ final class TerminalView: NSView, NSTextInputClient {
     override func scrollWheel(with e: NSEvent) {
         // AI エージェントなどがマウスの操作を受け取りたがっているときは、ホイールをそのアプリに送る
         // （アプリが自分の画面の中をスクロールする。ふつうのターミナルと同じ動き）
-        if term.mouseTracking {
+        checkInputOwner()
+        if term.mouseTracking && ownerInFront {
             let dy = e.hasPreciseScrollingDeltas ? e.scrollingDeltaY / cellH : e.scrollingDeltaY
             scrollAccum += dy
             let lines = Int(scrollAccum)
             guard lines != 0 else { return }
             scrollAccum -= CGFloat(lines)
-            let p = convert(e.locationInWindow, from: nil)
-            let row = max(1, min(term.rows, Int((p.y - gy + shiftUp) / cellH) + 1))
-            let col = max(1, min(term.cols, Int((p.x - gx) / cellW) + 1))
-            let button = lines > 0 ? 64 : 65                 // 上へ / 下へ
-            let one = term.sgrMouse ? "\u{1b}[<\(button);\(col);\(row)M"
-                : "\u{1b}[M" + String(UnicodeScalar(UInt8(min(255, 32 + button)))) + String(UnicodeScalar(UInt8(min(255, 32 + col))))
-                  + String(UnicodeScalar(UInt8(min(255, 32 + row))))
+            let (col, row) = mouseCell(e)
+            let one = mouseReport(lines > 0 ? 64 : 65, col, row, release: false, e)   // 上へ / 下へ
             pty.write(String(repeating: one, count: min(Swift.abs(lines), 10)))
             return
         }
@@ -1507,7 +1691,7 @@ final class TerminalView: NSView, NSTextInputClient {
 
     @objc func copy(_ sender: Any?) {
         guard let s = orderedSel() else { return }
-        let text = term.text(from: s.0, to: s.1)
+        let text = selRect ? term.rectText(rows: s.0.0...s.1.0, cols: s.0.1...s.1.1) : term.text(from: s.0, to: s.1)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
     }
