@@ -56,6 +56,18 @@ final class TerminalView: NSView, NSTextInputClient {
     private var balX: CGFloat = 0
     private var balY: CGFloat = 0
     private var gx: CGFloat { padL + balX }     // 文字の格子の左上
+    /// 画面の1ピクセル（Retina なら 0.5pt）
+    private var devicePx: CGFloat { 1 / max(1, window?.backingScaleFactor ?? 2) }
+    /// col 列目の左端の x。マスの幅は小数になるので、画面のピクセルにそろえる（塗りの境目がにじんで細いすき間に見えないように）
+    private func colX(_ col: Int) -> CGFloat {
+        let s = 1 / devicePx
+        return ((gx + CGFloat(col) * cellW) * s).rounded() / s
+    }
+    /// c0 列目から c1 列目の手前までを、ピクセルにそろえた四角で
+    private func colsRect(_ c0: Int, _ c1: Int, y: CGFloat) -> CGRect {
+        let x0 = colX(c0)
+        return CGRect(x: x0, y: y, width: colX(c1) - x0, height: cellH)
+    }
     private var gy: CGFloat { topPad + balY }
     private var cellOpacity: CGFloat = 1        // 背景色つきのマスにも透明度をかける
 
@@ -1052,7 +1064,7 @@ final class TerminalView: NSView, NSTextInputClient {
             if code != 0 {
                 let bgc = color(code, bold: false)
                 ctx.setFillColor(bgc.copy(alpha: bgc.alpha * cellOpacity) ?? bgc)
-                ctx.fill(CGRect(x: gx + CGFloat(c) * cellW, y: y, width: CGFloat(e - c) * cellW, height: cellH))
+                ctx.fill(colsRect(c, e, y: y))
             }
             c = e
         }
@@ -1063,7 +1075,7 @@ final class TerminalView: NSView, NSTextInputClient {
             let c1 = min(selRect || absRow == s.1.0 ? s.1.1 : n - 1, n - 1)
             if c1 >= c0 {
                 ctx.setFillColor(selColor)
-                ctx.fill(CGRect(x: gx + CGFloat(c0) * cellW, y: y, width: CGFloat(c1 - c0 + 1) * cellW, height: cellH))
+                ctx.fill(colsRect(c0, c1 + 1, y: y))
             }
         }
 
@@ -1169,7 +1181,7 @@ final class TerminalView: NSView, NSTextInputClient {
                 flush()
                 var pc = color(f, bold: at & A.bold != 0)
                 if at & A.dim != 0 { pc = pc.copy(alpha: 0.55) ?? pc }
-                drawPowerline(ctx, ch, CGRect(x: gx + CGFloat(col) * cellW, y: y, width: cellW, height: cellH), pc)
+                drawPowerline(ctx, ch, colsRect(col, col + 1, y: y), pc)
                 decorate(col, col + 1, f, at)
             } else {
                 flush()
@@ -1192,10 +1204,13 @@ final class TerminalView: NSView, NSTextInputClient {
         let solid = ch % 2 == 0
         let lw = max(1, (cellW * 0.08).rounded())
         ctx.saveGState()
-        ctx.clip(to: r)
         let path = CGMutablePath()
         let back = toRight ? r.minX : r.maxX    // まっすぐな辺の x
         let tip = toRight ? r.maxX : r.minX     // とがった方・ふくらんだ方の x
+        // 塗りのときは、まっすぐな辺を1ピクセルとなりのマスに重ねる（となりの背景とのあいだにすき間が見えないように）
+        let ov = solid ? devicePx : 0
+        ctx.clip(to: toRight ? CGRect(x: r.minX - ov, y: r.minY, width: r.width + ov, height: r.height)
+                             : CGRect(x: r.minX, y: r.minY, width: r.width + ov, height: r.height))
         if ch <= 0xE0B3 {
             // 三角：線のときは線の太さぶん内側に寄せて、マスの外で切れないようにする
             let inset = solid ? 0 : lw / 2
@@ -1212,6 +1227,7 @@ final class TerminalView: NSView, NSTextInputClient {
         }
         if solid {
             ctx.setFillColor(color)
+            if ov > 0 { ctx.fill(CGRect(x: toRight ? back - ov : back, y: r.minY, width: ov, height: r.height)) }
             ctx.addPath(path)
             ctx.fillPath()
         } else {
