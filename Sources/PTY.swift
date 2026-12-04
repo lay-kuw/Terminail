@@ -17,10 +17,16 @@ final class PTY {
     var onData: ((UnsafeBufferPointer<UInt8>) -> Void)?
     var onExit: (() -> Void)?
 
+    /// 閉じずに手放されたときも、シェルを終わらせて端末を閉じる
+    deinit {
+        if pid > 0 { kill(pid, SIGHUP) }
+        stop()
+    }
+
     @discardableResult
     func start(shell: String, cols: Int, rows: Int, env extra: [String: String]) -> Bool {
         stop()
-        var ws = winsize(ws_row: UInt16(rows), ws_col: UInt16(cols), ws_xpixel: 0, ws_ypixel: 0)
+        var ws = winsize(ws_row: UInt16(clamping: max(1, rows)), ws_col: UInt16(clamping: max(1, cols)), ws_xpixel: 0, ws_ypixel: 0)
         var env = ProcessInfo.processInfo.environment
         for (k, v) in extra { env[k] = v }
 
@@ -60,6 +66,7 @@ final class PTY {
     }
 
     private func readAvailable() {
+        guard fd >= 0 else { return }       // もう閉じた（閉じた直後に届いた合図）
         let n = buf.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
         if n <= 0 {
             if n < 0 && (errno == EAGAIN || errno == EINTR) { return }
@@ -158,7 +165,7 @@ final class PTY {
 
     func resize(cols: Int, rows: Int) {
         guard fd >= 0 else { return }
-        var ws = winsize(ws_row: UInt16(rows), ws_col: UInt16(cols), ws_xpixel: 0, ws_ypixel: 0)
+        var ws = winsize(ws_row: UInt16(clamping: max(1, rows)), ws_col: UInt16(clamping: max(1, cols)), ws_xpixel: 0, ws_ypixel: 0)
         _ = ioctl(fd, kTIOCSWINSZ, &ws)
     }
 

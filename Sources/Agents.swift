@@ -97,7 +97,105 @@ final class AgentState {
     /// 今回の頼みごとで考えていた時間の合計（承認待ちなど、AI が止まっていた時間は数えない）
     private(set) var thought: Double = 0
     var doing = ""          // いまやっていること（「Edit login.ts」など）
-    var request = ""        // 承認待ちのときの中身
+    var request = "" {      // 承認待ちのときの中身
+        didSet { requestTool = ""; requestDetail = ""; requestNote = ""; requestChange = ""; requestPlace = ""; requestCut = false }
+    }
+    /// 承認待ちの要求の番号。承認待ちになるたび・別の要求に替わるたびに増える
+    /// （前の要求の通知のボタンが、あとの要求に答えてしまわないように）。
+    /// 番号はアプリ全体で通し（同じ画面で AI を起動し直しても、前の番号と重ならない）
+    private(set) var requestID = 0
+    private static var lastRequest = 0
+    func newRequest() {
+        Self.lastRequest += 1
+        requestID = Self.lastRequest
+    }
+    /// 承認待ちのコマンドが長すぎて、hooks の知らせに入りきらなかった（ボタンでは答えず、タブで見てもらう）
+    var requestCut = false
+    /// まだ続きがある（Antigravity の Stop が「まだ終わっていない」と言っている：サブエージェントが動いているなど）
+    var more = false
+    /// hooks から届いた承認待ちのくわしい中身（トーストに出す。request を変えると消える）
+    var requestTool = ""
+    var requestDetail = ""
+    var requestNote = ""
+    var requestChange = ""  // ファイルの書き換えの中身（「- 前」「+ 後」）
+    var requestPlace = ""   // コマンドを動かすフォルダ
+    /// 承認の中身の全部（フォルダとコマンド、またはファイルと書き換えの中身）
+    var requestFull: String {
+        [requestPlace.isEmpty ? "" : (kind == .codex ? "session in " : "in ") + requestPlace, requestDetail, requestChange].filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+    /// 返事を待っている hook（中身と、つながり）。要求ごとに持ち、先頭から順に知らせに出す
+    private var held: [(event: AgentHookEvent, line: HookReply.Line)] = []
+    /// つながったが、まだ中身が届いていない hook
+    private var joining: [HookReply.Line] = []
+    /// 返事を待っている hook がある（ほかの道具の知らせでは、承認待ちを終わりにしない）
+    var pending: Bool { !held.isEmpty || !joining.isEmpty }
+    /// Codex は、hook が返事を待つあいだ端末に承認画面を出さない。待たせているあいだは true
+    var holding: Bool { kind == .codex && pending }
+    /// ボタンで答えるのをやめて、端末の承認画面に任せる
+    func letGo() { held = []; joining = [] }
+    /// くわしい中身が hook から届いた（ここからボタンで答えられる）。true なら、前の要求が終わって次の要求に替わった
+    var onDetail: ((Bool) -> Void)?
+    /// ボタンで答える前に、hook が待つのをやめた（端末で答えたなど）
+    var onAnswered: (() -> Void)?
+    /// 承認の中身を hooks の知らせから入れる。shell：その画面のシェル。
+    /// 知らせはほかのアプリからも送れるので、ボタンで答えられるのは、答える相手から直接受け取った中身に替えてから。
+    /// 先に待っている要求があれば、そちらを出したまま、後ろに並べる
+    func take(_ e: AgentHookEvent, shell: pid_t) {
+        if held.isEmpty {
+            if status == .approval { newRequest() }      // 承認待ちのまま次の要求が来た：いつも別の要求として数える
+            asking = false
+            fill(e)
+        }
+        guard !e.reply.isEmpty, let line = HookReply.Line(e.reply, shell: shell, server: kind == .codex, update: { [weak self] in self?.heard($0, $1) }) else { return }
+        joining.append(line)
+    }
+    private func heard(_ line: HookReply.Line, _ got: AgentHookEvent?) {
+        joining.removeAll { $0 === line }
+        if let got, got.kind == kind, got.event == "PermissionRequest" {
+            held.append((got, line))
+            if held.count == 1 { fill(got); onDetail?(false) }
+        } else if let i = held.firstIndex(where: { $0.line === line }) {
+            held.remove(at: i)
+            if i > 0 { return }
+            if next() { onDetail?(true) } else { onAnswered?() }
+        }
+    }
+    /// 次に待っている要求があれば、それに替えて true
+    func next() -> Bool {
+        guard let h = held.first else { return false }
+        newRequest()
+        fill(h.event)
+        return true
+    }
+    /// その道具の承認を待っていたか
+    func requested(_ e: AgentHookEvent) -> Bool { !requestTool.isEmpty && e.tool == requestTool
+        && e.detail.prefix(HookCLI.brief) == requestDetail.prefix(HookCLI.brief) }     // みんなに送る知らせは、途中までしか入っていない
+    private func fill(_ e: AgentHookEvent) {
+        request = e.what.isEmpty ? doing : e.what
+        requestTool = e.tool
+        requestDetail = e.detail
+        requestNote = e.note
+        requestChange = e.change
+        requestPlace = e.place
+        requestCut = e.detailCut
+    }
+    /// 端末で答えたばかり（hook はもう終わっていて、様子がまだ追いついていない）
+    var answered: Bool { held.first.map { !$0.line.alive } ?? false }
+    /// ボタン（Approve / Deny）で答えられる要求か。
+    /// 要求した hook がまだ返事を待っているときだけ（端末で答えると、AI が hook を終わらせるので false になる）
+    var direct: Bool { status == .approval && !asking && held.first?.line.alive == true }
+    /// いまの要求に答える。届いたら true（その要求は終わり）
+    func respond(_ yes: Bool) -> Bool {
+        guard direct, held[0].line.send(yes) else { return false }
+        held.removeFirst()
+        return true
+    }
+    /// 知らせに出す中身（替わったら、知らせを出し直す）
+    var shown: [String] {
+        [String(requestID), request, requestTool, requestFull, requestNote, String(asking), String(requestCut), String(direct)]
+    }
+    /// 承認ではなく、AI からの質問（選択肢から選ぶもの）を待っている。トーストでは答えず、タブを開いてもらう
+    var asking = false
     var prompt = ""         // 最後に頼んだこと
     var hookStatus = false  // hooks から「始まり・終わり・承認待ち」が届いている（届いていれば、そちらを正とする）
     var hookDoing = false   // hooks から「いまやっていること」が届いている
@@ -115,6 +213,9 @@ final class AgentState {
         fresh = false
         // 終わったら「いまやっていること」は消す（最後の作業の名前が、薄い字で残ったままにならないように）
         if s == .done || s == .waiting || s == .error { doing = ""; hookDoing = false }
+        if s != .approval { asking = false; held = []; joining = [] }
+        if s == .approval { newRequest() }
+        if s == .done || s == .waiting || s == .error { more = false }
         let now = CACurrentMediaTime()
         if status == .thinking { thought += now - since }
         // 新しい頼みごとが始まったら数え直す（承認のあとに考えを続けるときは、そのまま足していく）
@@ -156,6 +257,7 @@ enum AgentScreen {
         var approval = false    // 承認を待っている（「Do you want…」と「1. Yes」が出ている）
         var activity = ""       // 作業中の一言（「Pondering…」など）
         var question = ""       // 承認のたずね文
+        var asking = false          // 承認ではなく、選択肢から選ぶ質問（Codex の質問・Claude Code の質問）
     }
 
     /// 作業中の行（「✻ Pondering… (12s · ↓ 1.2k tokens)」「Working (5s • esc to interrupt)」など）
@@ -166,31 +268,76 @@ enum AgentScreen {
     private static let yesOption = try? NSRegularExpression(
         pattern: "^[\\s│┃|]*[❯>›]?\\s*1[.)]\\s*(yes|allow|approve|proceed)", options: [.caseInsensitive])
 
+    /// いま選んでいる選択肢の行（「❯ 2. No」「› 1. Yes」「> 1. Yes, run command」）
+    private static let pointed = try? NSRegularExpression(
+        pattern: "^[\\s│┃|]*[❯>›]\\s*(\\d+)[.)]\\s", options: [])
+
+    /// 選択肢の下に出る操作の案内（Claude Code「Esc to cancel」、Codex「Press enter to confirm or esc to cancel」、
+    /// Antigravity「↑/↓ Navigate」、質問の「Enter to select」「enter to submit answer」など）
+    private static func isKeyHint(_ l: String) -> Bool {
+        l.contains("esc to cancel") || l.contains("enter to confirm") || l.contains("navigate")
+            || l.contains("enter to select") || l.contains("enter to submit") || l.contains("submit answers")
+            || (l.contains("question ") && l.contains("unanswered"))
+    }
+
     /// 見るのは画面のいちばん下のあたりだけ（AI の入力欄・考え中の表示・承認のたずねはそこに出る）。
     /// 上のほうに残っている返事の文章に「esc to interrupt」や「permission」が書いてあっても、取り違えないように
     static let tailLines = 14
 
+    /// 画面の下のほうから様子を読む。承認・質問は、AI が出す選択の画面の形がそろっているときだけ
+    /// （たずね文・「1. Yes」・選んでいる印（❯ › >）・下の操作の案内）。返事の文章に「Press Enter to select」や
+    /// 「1. Yes」が書いてあるだけでは、承認・質問にしない
     static func scan(_ lines: [String]) -> Info {
         var info = Info()
-        let tail = lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.suffix(tailLines)
-        var asked = false
-        for raw in tail {
+        let tail = Array(lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.suffix(tailLines))
+        func has(_ re: NSRegularExpression?, _ raw: String) -> Bool {
+            re?.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) != nil
+        }
+        var asked = -1          // たずね文の行
+        var yes = -1            // 「1. Yes」の行
+        var pointer = -1        // 選んでいる印のついた選択肢の行
+        var hint = -1           // 操作の案内の行
+        var yn = false
+        var subagents = false
+        for (k, raw) in tail.enumerated() {
             let l = raw.lowercased()
-            let spin = spinner?.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) != nil
-            if l.contains("esc to interrupt") || l.contains("esc to cancel") || spin {
+            if l.contains("esc to interrupt") || l.contains("esc to cancel") || has(spinner, raw) {
                 info.busy = true
                 info.activity = activityText(raw)
             }
-            // 承認：たずね文があって、その下に選択肢（または y/n）が並んでいるときだけ
+            // Antigravity：サブエージェントだけが動いているあいだは、下の行に「1 subagent(s)」と出る
+            if l.contains("subagent(s)") { subagents = true }
             if l.contains("do you want") || l.contains("allow this") || l.contains("would you like to run")
-                || l.contains("requires approval") || l.contains("permission") {
-                if !asked { info.question = raw.trimmingCharacters(in: CharacterSet(charactersIn: " │┃|")) }
-                asked = true
+                || l.contains("requires approval") || l.contains("permission") || l.contains("run this command") {
+                if asked < 0 { info.question = raw.trimmingCharacters(in: CharacterSet(charactersIn: " │┃|")) }
+                if asked < 0 { asked = k }
             }
+            if asked >= 0 && yes < 0 && has(yesOption, raw) { yes = k }
+            if has(pointed, raw) { pointer = k }
+            if isKeyHint(l) { hint = k }
+            // 「(y/n)」で聞く形は、いちばん下の数行にあるときだけ
             let t = l.trimmingCharacters(in: CharacterSet(charactersIn: " │┃|"))
-            let yn = t.hasSuffix("(y/n)") || t.hasSuffix("[y/n]")
-            if asked && (yn || yesOption?.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) != nil) {
+            if asked >= 0 && k >= tail.count - 3 && (t.hasSuffix("(y/n)") || t.hasSuffix("[y/n]")) { yn = true }
+        }
+        if subagents { info.busy = true }
+        // 選ぶ画面：選んでいる印のついた選択肢があって、その下に操作の案内がある
+        let menu = pointer >= 0 && hint > pointer
+        if (asked >= 0 && yes > asked && menu) || yn { info.approval = true }
+        // 選択肢から選ぶ質問（Codex の「Question 1/2」・Claude Code の質問と答えの確認）：質問の案内の行で見分ける
+        if menu && !info.approval {
+            func guide(_ raw: String) -> Bool {
+                let l = raw.lowercased()
+                return l.contains("enter to submit answer") || l.contains("enter to select") || l.contains("submit answers")
+                    || (l.contains("question ") && l.contains("unanswered"))
+            }
+            if tail.contains(where: guide) {
                 info.approval = true
+                info.asking = true
+                info.question = ""
+                // Codex：「Question 1/1 (1 unanswered)」の次の行が質問
+                if let k = tail.firstIndex(where: { $0.lowercased().contains("unanswered") }), k + 1 < tail.count {
+                    info.question = tail[k + 1].trimmingCharacters(in: CharacterSet(charactersIn: " │┃|"))
+                }
             }
         }
         return info
@@ -233,6 +380,26 @@ struct AgentHookEvent {
     let session: String
     /// hooks を呼んだプロセスの端末（「ttys005」）。AI の画面から呼ばれていればその画面、裏のサーバーからなら空
     let tty: String
+    /// SubagentStart：呼んだサブエージェントの種類
+    let agentType: String
+    /// PreCompact / PostCompact：manual（/compact）か auto か
+    let trigger: String
+    /// 止まった理由（Antigravity の Stop：NO_TOOL_CALL / ERROR / USER_CANCELED など）
+    let reason: String
+    /// エラーの中身（Claude Code の StopFailure、Antigravity の Stop）
+    let error: String
+    /// 道具の使いみちの説明（Claude Code の Bash の description など。承認のトーストに出す）
+    let note: String
+    /// AskUserQuestion の最初の質問の文
+    let question: String
+    /// 承認待ちのコマンドなどが長すぎて、途中までしか入っていない
+    let detailCut: Bool
+    /// ファイルの書き換えの中身
+    let change: String
+    /// コマンドを動かすフォルダ（承認で見せる）
+    let place: String
+    /// この要求に答える口（HookReply）の目印。答えられない要求なら空
+    let reply: String
 
     init?(_ info: [AnyHashable: Any]) {
         func s(_ k: String) -> String { info[k] as? String ?? "" }
@@ -249,11 +416,38 @@ struct AgentHookEvent {
         cwd = s("cwd")
         session = s("session")
         tty = s("tty")
+        agentType = s("agentType")
+        trigger = s("trigger")
+        reason = s("reason")
+        note = s("note")
+        question = s("question")
+        error = s("error")
+        detailCut = s("detailCut") == "1"
+        change = s("change")
+        place = s("place")
+        reply = s("reply")
+    }
+
+    /// 道具と中身を短く（「Edit login.ts」など）
+    var what: String {
+        tool.isEmpty ? Self.short(detail) : (detail.isEmpty ? tool : tool + " " + Self.short(detail))
+    }
+
+    /// 「/Users/me/app/src/login.ts」→「login.ts」、長いコマンドは短く
+    static func short(_ s: String) -> String {
+        let one = s.prefix(HookCLI.brief).replacingOccurrences(of: "\n", with: " ")
+        if !one.contains(" "), one.contains("/") { return (one as NSString).lastPathComponent }
+        return String(one.prefix(80))
     }
 }
 
 /// コマンドラインとして呼ばれたとき（hooks から）。ふつうに起動したときは nil を返す
 enum HookCLI {
+    /// みんなに送る知らせに入れる長さ（文字）
+    static let brief = 600
+    /// 承認のカードで全部見せる長さ（バイト）。これより長ければ、タブで見てもらう
+    static let most = 40_000
+
     static func run(_ args: [String]) -> Int32? {
         guard args.count >= 2 else { return nil }
         switch args[1] {
@@ -281,22 +475,126 @@ enum HookCLI {
         let detail = keys.map { str(lower[$0]) }.first { !$0.isEmpty } ?? ""
         let tool = [json["tool_name"], json["tool"], call["name"]].map(str).first { !$0.isEmpty } ?? ""
         let prompt = str(json["prompt"]).isEmpty ? str(json["lastUserInput"]) : str(json["prompt"])
+        // ファイルの書き換えは、前と後の中身も見せる
+        func lines(_ k: String, _ mark: String) -> [String] {
+            str(input[k]).isEmpty ? [] : str(input[k]).components(separatedBy: "\n").map { mark + $0 }
+        }
+        let change = (lines("old_string", "- ") + lines("new_string", "+ ") + lines("content", "+ ")).joined(separator: "\n")
+        let cut = detail.count > brief || change.count > brief
+        // コマンドや相対パスは、どのフォルダでの話かも見せる
+        let file = str(input["file_path"])
+        let place = !str(lower["command"]).isEmpty || (!file.isEmpty && !file.hasPrefix("/")) ? str(json["cwd"]) : ""
+        let note = str(lower["description"]).isEmpty ? str(lower["explanation"]) : str(lower["description"])
+        // 動かし方が変わる値も、フォルダのとなりに見せる
+        let how = (truth(input["run_in_background"]) == true ? " · in background" : "") + (number(input["timeout"]).map { " · timeout \($0)ms" } ?? "")
+        // Claude Code・Codex の承認：中身を全部見せられるなら、アプリのボタンからの返事を待つ
+        let channel = event == "PermissionRequest" && (kind == .claude || (kind == .codex && asksUser(str(json["transcript_path"]))))
+            && detail.utf8.count + change.utf8.count <= most && !detail.isEmpty && showsAll(kind, tool, input)
+            && (!place.isEmpty || file.hasPrefix("/")) && plain(detail + change) && plain(place + note, lines: false) ? HookReply() : nil
         var idle = ""
         if let b = json["fullyIdle"] as? Bool { idle = b ? "true" : "false" }
-        let info: [String: String] = [
+        var info: [String: String] = [
             "pane": pane, "agent": kind.rawValue, "event": event,
             "tool": tool,
-            "detail": String(detail.prefix(200)),
+            "detail": String(detail.prefix(brief)),
+            "detailCut": cut ? "1" : "",
+            "change": String(change.prefix(brief)),
+            "place": (place as NSString).abbreviatingWithTildeInPath + (place.isEmpty ? "" : how),
+            "reply": channel?.id ?? "",
+            "note": String(note.prefix(200)),
             "prompt": String(prompt.prefix(200)),
             "message": String(str(json["message"]).prefix(200)),
             "type": str(json["notification_type"]),
             "idle": idle,
             "cwd": str(json["cwd"]),
             "session": [json["session_id"], json["sessionId"], json["conversationId"]].map(str).first { !$0.isEmpty } ?? "",
-            "tty": controllingTTY()
+            "tty": controllingTTY(),
+            "agentType": str(json["agent_type"]),
+            "trigger": str(json["trigger"]),
+            "reason": str(json["terminationReason"]),
+            "error": String(errorText(json["error"]).prefix(200)),
+            "question": String(firstQuestion(input["questions"]).prefix(300))
         ]
         DistributedNotificationCenter.default().postNotificationName(AgentHookEvent.name, object: nil,
                                                                     userInfo: info, deliverImmediately: true)
+        // 返事をもらう相手には、中身を全部送る
+        info["detail"] = detail
+        info["change"] = change
+        info["detailCut"] = ""
+        // 待っているあいだも、端末の承認画面はそのまま使える（端末で答えると、Claude Code がこのプロセスを終わらせる）
+        switch channel.flatMap({ $0.wait(info, server: kind == .codex) }) {
+        case true?: print(#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#)
+        case false? where kind == .codex:       // Codex は interrupt を受けつけない
+            print(#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied by the user"}}}"#)
+        case false?: print(#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Denied by the user","interrupt":true}}}"#)
+        case nil: break     // 何も返さない：承認は端末で
+        }
+    }
+
+    /// 見えない文字や、並び順を変える文字が入っていないか（見た目と中身がちがうものは、ボタンでは答えない）
+    private static func plain(_ s: String, lines: Bool = true) -> Bool {
+        s.unicodeScalars.allSatisfy {
+            (lines && ($0 == "\n" || $0 == "\t")) || ![.control, .format, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory)
+        }
+    }
+
+    /// 道具に渡す値を、知らせで全部見せられるか。道具ごとに決めた名前と型の値だけのとき
+    /// （知らない道具・知らない値があれば、ボタンでは答えない）
+    private static func showsAll(_ kind: AgentKind, _ tool: String, _ input: [String: Any]) -> Bool {
+        if kind == .codex {
+            return ["Bash", "apply_patch"].contains(tool)
+                && input.allSatisfy { k, v in (k == "command" && v is String) || (k == "description" && (v is String || v is NSNull)) }
+        }
+        let texts: Set<String>
+        switch tool {
+        case "Bash": texts = ["command", "description"]
+        case "Edit": texts = ["file_path", "old_string", "new_string"]
+        case "Write": texts = ["file_path", "content"]
+        default: return false
+        }
+        return input.allSatisfy { k, v in
+            switch k {
+            case "run_in_background" where tool == "Bash": return truth(v) != nil       // 見せる
+            case "timeout" where tool == "Bash": return number(v) != nil                // 見せる
+            case "dangerouslyDisableSandbox" where tool == "Bash", "replace_all" where tool == "Edit": return truth(v) == false
+            default: return texts.contains(k) && v is String
+            }
+        }
+    }
+
+    /// Codex の承認を、人がするのか（自動レビューに任せる設定なら、横取りしない）。記録の最後の設定を見る
+    private static func asksUser(_ transcript: String) -> Bool {
+        guard let f = FileHandle(forReadingAtPath: transcript), let end = try? f.seekToEnd() else { return true }
+        try? f.seek(toOffset: end > 4_000_000 ? end - 4_000_000 : 0)
+        guard let d = try? f.readToEnd(), let r = d.range(of: Data(#""approvals_reviewer":""#.utf8), options: .backwards) else { return true }
+        return d[r.upperBound...].starts(with: Data(#"user""#.utf8))
+    }
+
+    /// JSON の true / false（数字の 0 や 1 は入れない）
+    private static func truth(_ v: Any?) -> Bool? {
+        guard let n = v as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+        return n.boolValue
+    }
+
+    /// JSON の数字（true / false は入れない）
+    private static func number(_ v: Any?) -> NSNumber? {
+        guard let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+        return n
+    }
+
+    /// AskUserQuestion の最初の質問の文（いくつかあれば「ほか N 問」を添える）
+    private static func firstQuestion(_ v: Any?) -> String {
+        guard let list = v as? [[String: Any]], let q = list.first?["question"] as? String else { return "" }
+        return list.count > 1 ? q + " (+\(list.count - 1) more)" : q
+    }
+
+    /// エラーは文字のことも、{ "message": … } のような形のこともある
+    private static func errorText(_ v: Any?) -> String {
+        if let s = v as? String { return s }
+        if let d = v as? [String: Any] {
+            for k in ["message", "type", "error"] { if let s = d[k] as? String, !s.isEmpty { return s } }
+        }
+        return ""
     }
 
     /// このプロセスの端末の名前（「ttys005」）。端末を持たない（裏で動くサーバーから呼ばれた）なら空
@@ -315,10 +613,195 @@ enum HookCLI {
         var data = Data()
         let done = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
-            data = FileHandle.standardInput.readDataToEndOfFile()
+            data = (try? FileHandle.standardInput.readToEnd()) ?? Data()
             done.signal()
         }
         return done.wait(timeout: .now() + 1) == .success ? data : Data()
+    }
+}
+
+// MARK: - 承認の返事
+
+/// 承認の要求1つごとの、返事の口。hook がソケットを開いて待ち、アプリがつないで答えを書く（y / n の1文字）。
+/// 答えは必ずその要求に届き、ほかの要求や端末には届かない（場所は、このユーザしか入れないフォルダ）。
+/// 見せる中身も、答えるのと同じつながりで送る（見せたものと、答える相手がずれない）。
+/// つないでいるあいだだけ待つので、hook とアプリのどちらが終わっても、もう片方にすぐ伝わる
+final class HookReply {
+    let id = UUID().uuidString
+    private let fd: Int32
+    private static var file: UnsafeMutablePointer<CChar>?      // 急に止められたときに片付けるファイル
+
+    // hook の側
+
+    init?() {
+        fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        guard Self.address(id, { bind(fd, $0, $1) }) == 0, listen(fd, 1) == 0 else { close(fd); return nil }
+        Self.file = Self.path(id).flatMap { strdup($0) }
+        for s in [SIGTERM, SIGINT, SIGHUP] {
+            signal(s) { _ in
+                if let f = HookReply.file { unlink(f) }
+                _exit(0)
+            }
+        }
+    }
+
+    /// 中身を送って、答えを待つ（答えなければ nil）。アプリが 3 秒以内につないでこなければ（知らせる画面がないなど）、すぐあきらめる
+    /// server：裏のサーバーから呼ばれた（Codex）。端末の承認画面が出ないまま待つので、短めにあきらめる
+    func wait(_ info: [String: String], server: Bool = false) -> Bool? {
+        var f = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let c = poll(&f, 1, server ? 1000 : 3000) > 0 ? accept(fd, nil, nil) : -1
+        close(fd)
+        if let p = Self.path(id) { unlink(p) }      // つながったら、もうファイルはいらない
+        guard c >= 0 else { return nil }
+        defer { close(c) }
+        Self.quiet(c)
+        // つないできたのが、この AI の画面を開いているアプリのときだけ
+        guard Self.descends(getpid(), from: Self.peer(c)) || (server && Self.twin(Self.peer(c))), var d = try? JSONSerialization.data(withJSONObject: info) else { return nil }
+        d.append(10)
+        while !d.isEmpty {
+            let n = d.withUnsafeBytes { write(c, $0.baseAddress, $0.count) }
+            guard n > 0 else { return nil }
+            d = Data(d.dropFirst(n))
+        }
+        let limit = time(nil) + Self.patience
+        while getppid() != 1 && !(server && time(nil) >= limit) {     // 呼んだ AI がいなくなったら終わる
+            f = pollfd(fd: c, events: Int16(POLLIN), revents: 0)
+            guard poll(&f, 1, 1000) > 0 else { continue }
+            var b: UInt8 = 0
+            guard read(c, &b, 1) == 1 else { return nil }      // アプリが離れた・終わった
+            return b == UInt8(ascii: "y") ? true : b == UInt8(ascii: "n") ? false : nil
+        }
+        return nil
+    }
+
+    /// Codex を待たせておく長さ（秒）
+    private static let patience = 120
+
+    // アプリの側
+
+    /// 待っている hook とのつながり。手放すと、hook は「もう待たなくてよい」とわかって終わる
+    final class Line {
+        private let fd: Int32
+        private let source: DispatchSourceRead
+        private var data = Data()
+        private(set) var ready = false      // 中身が届いた
+
+        /// shell：その画面のシェル。つないだ相手が、その中で動いているときだけ使う
+        /// server：裏のサーバーから呼ばれる AI（Codex）。どの画面の中でもないことがあるので、相手が Terminail の hook かで確かめる
+        /// update：中身が届いた。nil なら、答える前に hook が終わった（端末で答えたなど）
+        init?(_ id: String, shell: pid_t, server: Bool = false, update: @escaping (Line, AgentHookEvent?) -> Void) {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { return nil }
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)      // シェルに引き継がない（アプリが終わっても、つながったままにならないように）
+            HookReply.quiet(fd)
+            guard HookReply.address(id, { connect(fd, $0, $1) }) == 0,
+                  HookReply.descends(HookReply.peer(fd), from: shell) || (server && HookReply.twin(HookReply.peer(fd))) else {
+                close(fd)
+                return nil
+            }
+            self.fd = fd
+            source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
+            source.setEventHandler { [weak self] in
+                guard let self else { return }
+                var buf = [UInt8](repeating: 0, count: 8192)
+                let n = read(fd, &buf, buf.count)
+                // 中身は1回だけ届く。そのあとに来るのは、終わったとき
+                if n > 0 && !self.ready && self.data.count < 262_144 {
+                    self.data.append(contentsOf: buf[..<n])
+                    guard self.data.last == 10 else { return }
+                    if let d = try? JSONSerialization.jsonObject(with: self.data) as? [String: String], let e = AgentHookEvent(d) {
+                        self.ready = true
+                        update(self, e)
+                        return
+                    }
+                }
+                self.source.cancel()
+                update(self, nil)
+            }
+            source.setCancelHandler { close(fd) }
+            source.resume()
+        }
+
+        deinit {
+            if !source.isCancelled { shutdown(fd, SHUT_RDWR) }
+            source.cancel()
+        }
+
+        /// hook がまだ待っているか
+        var alive: Bool {
+            var f = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            return ready && !source.isCancelled && poll(&f, 1, 0) == 0
+        }
+
+        func send(_ yes: Bool) -> Bool {
+            var b = UInt8(ascii: yes ? "y" : "n")
+            return alive && write(fd, &b, 1) == 1
+        }
+    }
+
+    /// 知らせはほかのアプリからも送れるので、目印が UUID の形のときだけ使う
+    private static func path(_ id: String) -> String? {
+        var buf = [CChar](repeating: 0, count: 1024)
+        guard UUID(uuidString: id) != nil, confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count) > 0 else { return nil }
+        return (String(cString: buf) as NSString).appendingPathComponent("terminail-" + id)
+    }
+
+    /// 急に止められた hook が残したファイルを片付ける（待つ口のファイルは数秒で消えるので、古いものは全部いらない）
+    static func sweep() {
+        guard let dir = path(UUID().uuidString).map({ ($0 as NSString).deletingLastPathComponent }) else { return }
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] where name.hasPrefix("terminail-") {
+            var st = stat()
+            guard let p = path(String(name.dropFirst(10))), lstat(p, &st) == 0, [S_IFSOCK, S_IFIFO].contains(st.st_mode & S_IFMT),
+                  time(nil) - st.st_mtimespec.tv_sec > 60 else { continue }
+            unlink(p)
+        }
+    }
+
+    /// 相手が先に閉じていても、書くときに止められないように
+    private static func quiet(_ fd: Int32) {
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    /// つながっている相手のプロセス
+    private static func peer(_ fd: Int32) -> pid_t {
+        var p: pid_t = 0
+        var n = socklen_t(MemoryLayout<pid_t>.size)
+        return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &p, &n) == 0 ? p : 0
+    }
+
+    /// 相手が、このプログラムと同じ Terminail か
+    private static func twin(_ pid: pid_t) -> Bool {
+        func path(_ p: pid_t) -> String? {
+            var b = [CChar](repeating: 0, count: 4096)
+            return proc_pidpath(p, &b, UInt32(b.count)) > 0 ? String(cString: b) : nil
+        }
+        guard pid > 1, let a = path(pid) else { return false }
+        return a == path(getpid())
+    }
+
+    /// pid が root の中で動いているか（親をたどる。AI は hooks を端末から切り離して呼ぶので、端末の名前では調べられない）
+    private static func descends(_ pid: pid_t, from root: pid_t) -> Bool {
+        var p = pid
+        for _ in 0..<64 where p > 1 && root > 1 {
+            if p == root { return true }
+            var i = proc_bsdshortinfo()
+            let size = Int32(MemoryLayout<proc_bsdshortinfo>.size)
+            guard proc_pidinfo(p, PROC_PIDT_SHORTBSDINFO, 0, &i, size) == size else { return false }
+            p = pid_t(i.pbsi_ppid)
+        }
+        return false
+    }
+
+    private static func address(_ id: String, _ body: (UnsafePointer<sockaddr>, socklen_t) -> Int32) -> Int32 {
+        var a = sockaddr_un()
+        guard let p = path(id)?.utf8CString, p.count <= MemoryLayout.size(ofValue: a.sun_path) else { return -1 }
+        a.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &a.sun_path) { to in p.withUnsafeBytes { to.copyMemory(from: $0) } }
+        return withUnsafePointer(to: &a) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { body($0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
     }
 }
 
@@ -338,14 +821,17 @@ enum AgentHooks {
         let h = NSHomeDirectory()
         return [
             Target(kind: .claude, dir: h + "/.claude", file: h + "/.claude/settings.json",
-                   events: [("UserPromptSubmit", nil), ("PreToolUse", "*"), ("PostToolUse", "*"), ("Notification", nil), ("Stop", nil)],
+                   events: [("SessionStart", nil), ("UserPromptSubmit", nil), ("PreToolUse", "*"), ("PermissionRequest", "*"),
+                            ("PostToolUse", "*"), ("SubagentStart", nil), ("PreCompact", nil), ("PostCompact", nil),
+                            ("Notification", nil), ("Stop", nil), ("StopFailure", nil)],
                    style: .wrapped),
             Target(kind: .codex, dir: h + "/.codex", file: h + "/.codex/hooks.json",
-                   events: [("UserPromptSubmit", nil), ("PreToolUse", ".*"), ("PermissionRequest", ".*"), ("PostToolUse", ".*"), ("Stop", nil)],
+                   events: [("SessionStart", nil), ("UserPromptSubmit", nil), ("PreToolUse", ".*"), ("PermissionRequest", ".*"),
+                            ("PostToolUse", ".*"), ("SubagentStart", nil), ("PreCompact", nil), ("PostCompact", nil), ("Stop", nil)],
                    style: .wrapped),
             // Antigravity CLI：道具のイベントは matcher つき、ほかのイベントはコマンドをそのまま並べる
             Target(kind: .antigravity, dir: h + "/.gemini", file: h + "/.gemini/config/hooks.json",
-                   events: [("PreInvocation", nil), ("PreToolUse", "*"), ("PostToolUse", "*"), ("Stop", nil)],
+                   events: [("SessionStart", nil), ("PreInvocation", nil), ("PreToolUse", "*"), ("PostToolUse", "*"), ("Stop", nil)],
                    style: .named),
         ]
     }
@@ -376,10 +862,14 @@ enum AgentHooks {
         var added: [String] = []
         for t in targets where FileManager.default.fileExists(atPath: t.dir) {
             guard var root = read(t.file) else { continue }   // JSON として読めないファイルには触らない
-            backup(t.file)
+            let before = NSDictionary(dictionary: root)
             strip(&root, t)
             for (event, matcher) in t.events {
-                let handler: [String: Any] = ["type": "command", "command": "\(quoted) --hook \(t.kind.rawValue) \(event)"]
+                // Claude Code はシェルで動かすので、Terminail の外では何も起動しない
+                // （exec：答えが決まって Claude Code が hook を終わらせるとき、すぐ届くように）
+                let guarded = t.kind == .claude ? "[ -z \"$TERMINAIL_PANE\" ] || exec " : ""
+                var handler: [String: Any] = ["type": "command", "command": "\(guarded)\(quoted) --hook \(t.kind.rawValue) \(event)"]
+                if t.kind == .claude && event == "PermissionRequest" { handler["timeout"] = 43200 }    // 返事を待つので長め（12時間）
                 var group: [String: Any] = ["hooks": [handler]]
                 if let m = matcher { group["matcher"] = m }
                 if t.style == .named && matcher == nil { group = handler }
@@ -390,6 +880,8 @@ enum AgentHooks {
                 events[event] = list
                 root[key] = events
             }
+            if before.isEqual(to: root) { added.append(t.kind.title); continue }    // もう入っている：書き直さない
+            backup(t.file)
             if write(root, t.file) { added.append(t.kind.title) }
         }
         return added
@@ -525,14 +1017,55 @@ enum AgentText {
     }
 }
 
+/// 考え中の、波のように順番に弾む3つの点。動きは GPU に任せる（アプリは何も描き直さない）
+final class WaveDots: CALayer {
+    private let dots = (0..<3).map { _ in CALayer() }
+
+    override init() {
+        super.init()
+        for (k, d) in dots.enumerated() {
+            d.frame = CGRect(x: CGFloat(k) * 5, y: -1.5, width: 3, height: 3)
+            d.cornerRadius = 1.5
+            addSublayer(d)
+        }
+    }
+    override init(layer: Any) { super.init(layer: layer) }
+    required init?(coder: NSCoder) { fatalError("not supported") }
+
+    /// 色を合わせて動かす（もう動いていればそのまま。ウィンドウをしまったときなどに止まっていたら、動かし直す）
+    func run(_ color: CGColor) {
+        let period = 1.2
+        for (k, d) in dots.enumerated() {
+            d.backgroundColor = color
+            guard d.animation(forKey: "wave") == nil else { continue }
+            let up = CAKeyframeAnimation(keyPath: "transform.translation.y")
+            up.values = [1, -2.5, 1, 1]
+            let glow = CAKeyframeAnimation(keyPath: "opacity")
+            glow.values = [0.4, 1, 0.4, 0.4]
+            for a in [up, glow] {
+                a.keyTimes = [0, 0.25, 0.5, 1]
+                a.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 3)
+                a.duration = period
+            }
+            let g = CAAnimationGroup()
+            g.animations = [up, glow]
+            g.duration = period
+            g.repeatCount = .infinity
+            g.timeOffset = period - Double(k) * 0.15      // 右の点ほど少し遅れて弾む
+            g.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)   // ずっと動くので控えめに
+            d.add(g, forKey: "wave")
+        }
+    }
+}
+
 // MARK: - カードの並び（AI モードの左の一覧・⌘L ののぞき見）
 
 final class AgentListView: NSView {
     enum Style { case sidebar, peek }
-    enum Action { case select(Int), approve(Int, Int), deny(Int, Int) }
+    enum Action { case select(Int), icon(Int) }
 
     /// カードの中の1行
-    struct Row {
+    struct Row: Equatable {
         var kind: AgentKind?
         var image: NSImage?
         var status: AgentStatus?
@@ -540,13 +1073,12 @@ final class AgentListView: NSView {
         var text: String
         var time: String
         var ask: Bool
-        var pane: Int
         var labelFace = ""
         var remote: RemoteKind? = nil     // ssh などでつないでいる（AI がいないときだけ）
     }
 
     /// タブ1つぶんのカード（いつも2行：タブの名前と、AI の様子かコマンド）
-    struct Card {
+    struct Card: Equatable {
         var icon: String
         var color: NSColor
         var name: String
@@ -569,6 +1101,7 @@ final class AgentListView: NSView {
                 reveal(a)
             }
             needsDisplay = true
+            needsLayout = true
         }
     }
     private var shownActive = -1
@@ -578,12 +1111,19 @@ final class AgentListView: NSView {
     var fg: NSColor = .white
     /// 右端の仕切りの線の色（左の一覧だけ。画面分割の線と同じ）
     var divider: NSColor?
-    var onAction: ((Action, NSRect) -> Void)?
+    var onAction: ((Action) -> Void)?
     /// 上にあけておく高さ（左の一覧では、信号ボタンの行）
     var topInset: CGFloat = 0
 
     private var hits: [(NSRect, Action)] = []
     private var timer: Timer?
+
+    // 動く飾りは GPU のレイヤーで（カードを描き直さずに動かす）
+    private let decor = CALayer()             // カードの出る範囲（はみ出した所は切る）
+    private let glass = CAGradientLayer()     // マウスを乗せたカードの、薄いガラスの光
+    private var waves: [Int: WaveDots] = [:]  // 考え中の点（カードの番号ごと）
+    private var mouse: NSPoint?
+    private var hovered: Int?
 
     static let rowH: CGFloat = 18
     static let pad: CGFloat = 4
@@ -593,6 +1133,19 @@ final class AgentListView: NSView {
     init(style: Style) {
         self.style = style
         super.init(frame: .zero)
+        wantsLayer = true
+        decor.masksToBounds = true
+        glass.cornerRadius = 11
+        glass.borderWidth = 1
+        glass.shadowOffset = .zero
+        glass.shadowRadius = 6
+        glass.shadowOpacity = 0.35
+        glass.opacity = 0
+        decor.addSublayer(glass)
+        layer?.addSublayer(decor)
+        // 別のアプリを使っているあいだも、マウスが出ていったことがわかるように activeAlways
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
     }
     required init?(coder: NSCoder) { fatalError("not supported") }
 
@@ -608,10 +1161,13 @@ final class AgentListView: NSView {
     /// （のぞき見でもタブが1つなら1列。半分の幅のカードが左に寄らないように）
     var columns: Int { style == .peek ? min(2, max(1, cards.count)) : 1 }
 
+    /// カードとカードのすき間
+    private var gap: CGFloat { style == .peek ? 10 : 3 }
+
     /// カードの場所（スクロールする前の位置）
     private func cardRects(width: CGFloat) -> [NSRect] {
         let cols = columns
-        let gap: CGFloat = style == .peek ? 10 : 3
+        let gap = self.gap
         let side: CGFloat = style == .peek ? 0 : 8
         let w = (width - side * 2 - gap * CGFloat(cols - 1)) / CGFloat(cols)
         var out: [NSRect] = []
@@ -642,9 +1198,12 @@ final class AgentListView: NSView {
 
     // MARK: スクロール（カードが入りきらないとき。マウスのホイールでもトラックパッドでも、なめらかに）
 
-    private var scrollY: CGFloat = 0          // いま描いている位置
+    private var scrollY: CGFloat = 0 {        // いま描いている位置
+        didSet { if scrollY != oldValue { needsLayout = true } }
+    }
     private var scrollTarget: CGFloat = 0     // 向かっている位置
-    private var scrollTimer: Timer?
+    private var scrollTicker: Ticker?
+    private var scrollClock = FrameClock()
 
     /// 下にあけておく高さ（左の一覧だけ。のぞき見はパネルがカードの高さぴったりなので、あけるとずれる）
     private var bottomInset: CGFloat { style == .sidebar ? 8 : 0 }
@@ -659,8 +1218,8 @@ final class AgentListView: NSView {
         guard maxScroll > 0 else { return }
         if e.hasPreciseScrollingDeltas {
             // トラックパッド・Magic Mouse：指の動きにそのままついていく（慣性もそのまま）
-            scrollTimer?.invalidate()
-            scrollTimer = nil
+            scrollTicker?.stop()
+            scrollTicker = nil
             scrollTarget = clampScroll(scrollTarget - e.scrollingDeltaY)
             scrollY = scrollTarget
             needsDisplay = true
@@ -686,21 +1245,20 @@ final class AgentListView: NSView {
     }
 
     private func animateScroll() {
-        guard scrollTimer == nil else { return }
-        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
+        guard scrollTicker == nil else { return }
+        scrollClock.reset()
+        scrollTicker = Ticker.start(screen: window?.screen) { [weak self] in
+            guard let self else { return false }
             let d = self.scrollTarget - self.scrollY
+            self.needsDisplay = true
             if abs(d) < 0.5 {
                 self.scrollY = self.scrollTarget
-                self.scrollTimer?.invalidate()
-                self.scrollTimer = nil
-            } else {
-                self.scrollY += d * 0.22
+                self.scrollTicker = nil
+                return false
             }
-            self.needsDisplay = true
+            self.scrollY += d * approach(0.22, frames: self.scrollClock.frames())
+            return true
         }
-        RunLoop.main.add(t, forMode: .common)
-        scrollTimer = t
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -726,17 +1284,110 @@ final class AgentListView: NSView {
 
     /// エンター：選んでいるカードのタブを表示
     func activateCursor() {
-        guard let c = cursor, let r = cardRect(c) else { return }
-        onAction?(.select(c), r)
+        guard let c = cursor, cards.indices.contains(c) else { return }
+        onAction?(.select(c))
     }
 
-    // MARK: 動き（考え中の点・承認待ちの点滅）
+    // MARK: マウスを乗せたカードの光・考え中の点
+
+    override func mouseEntered(with e: NSEvent) { hover(convert(e.locationInWindow, from: nil)) }
+    override func mouseMoved(with e: NSEvent) { hover(convert(e.locationInWindow, from: nil)) }
+    override func mouseExited(with e: NSEvent) { hover(nil) }
+
+    private func hover(_ p: NSPoint?) {
+        mouse = p
+        placeGlass()
+    }
+
+    /// 光をマウスの下のカードへ。ふわっと現れて、となりのカードへはするっと移り、離れるとふわっと消える
+    private func placeGlass() {
+        let rects = cardRects(width: bounds.width)
+        // カードのすき間は、近いほうのカードに乗っていることにする（ゆっくり移るときに、光が一度消えないように）
+        let now = mouse.flatMap { p in
+            p.y < topInset ? nil : rects.firstIndex {
+                $0.insetBy(dx: -gap / 2, dy: -gap / 2).offsetBy(dx: 0, dy: -scrollY).contains(p)
+            }
+        }
+        let before = hovered
+        hovered = now
+        guard let i = now else {
+            if before != nil { fade { glass.opacity = 0 } }
+            return
+        }
+        let r = rects[i].offsetBy(dx: 0, dy: -scrollY - topInset)
+        func tint() {
+            let c = cards[i].color
+            glass.colors = [fg.withAlphaComponent(0.08).cgColor, fg.withAlphaComponent(0.025).cgColor]
+            glass.borderColor = c.withAlphaComponent(0.18).cgColor
+            glass.shadowColor = c.cgColor
+        }
+        if before == i {
+            // 乗ったまま：スクロールしたら、カードにぴったりついていく（動いていなければ触らず、すべっている途中の光を止めない）
+            still { if glass.frame != r { glass.frame = r }; tint() }
+        } else if before != nil || (glass.presentation()?.opacity ?? 0) > 0.05 {
+            fade { glass.frame = r; tint(); glass.opacity = 1 }      // まだ光が見えている：いまの場所からすべって移る
+        } else {
+            still { glass.frame = r; tint() }
+            fade { glass.opacity = 1 }
+        }
+    }
+
+    private func fade(_ body: () -> Void) {
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.18)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        body()
+        CATransaction.commit()
+    }
+
+    private func still(_ body: () -> Void) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        body()
+        CATransaction.commit()
+    }
+
+    override func layout() {
+        super.layout()
+        still {
+            decor.frame = NSRect(x: 0, y: topInset, width: bounds.width, height: max(0, bounds.height - topInset))
+            let rects = cardRects(width: bounds.width)
+            for (i, w) in waves where !cards.indices.contains(i) || cards[i].row.status != .thinking {
+                w.removeFromSuperlayer()
+                waves[i] = nil
+            }
+            for (i, c) in cards.enumerated() where c.row.status == .thinking {
+                let w = waves[i] ?? WaveDots()
+                if waves[i] == nil { waves[i] = w; decor.addSublayer(w) }
+                let r = rects[i]
+                w.position = CGPoint(x: r.minX + 10 + AgentBadge.column + 6,
+                                     y: r.minY + Self.pad + Self.rowH * 1.5 - scrollY - topInset)
+                w.run(AgentStatus.thinking.color(palette).cgColor)
+            }
+        }
+        placeGlass()
+    }
+
+    // MARK: 動き（承認待ちの点滅）
+
+    private func pulses(_ c: Card) -> Bool { c.row.status == .approval || c.remote }
+
+    /// 明滅しているカードの所だけ描き直す
+    private func pulseTick() {
+        for (c, r) in zip(cards, cardRects(width: bounds.width)) where pulses(c) { setNeedsDisplay(r.offsetBy(dx: 0, dy: -scrollY)) }
+    }
+
+    /// ウィンドウが隠れた・また見えた（見えたら、止まっていた考え中の点も動かし直す）
+    func visibilityChanged() {
+        updateTimer()
+        needsLayout = true
+    }
 
     private func updateTimer() {
-        let need = window != nil && !isHiddenOrHasHiddenAncestor
-            && cards.contains { $0.row.status == .thinking || $0.row.status == .approval || $0.remote }
+        let need = window?.occlusionState.contains(.visible) == true && !isHiddenOrHasHiddenAncestor
+            && cards.contains(where: pulses)
         if need && timer == nil {
-            let t = Timer(timeInterval: 1.0 / 15.0, repeats: true) { [weak self] _ in self?.needsDisplay = true }
+            let t = Timer(timeInterval: 1.0 / 15.0, repeats: true) { [weak self] _ in self?.pulseTick() }
             RunLoop.main.add(t, forMode: .common)
             timer = t
         } else if !need {
@@ -748,12 +1399,12 @@ final class AgentListView: NSView {
     func stop() {
         timer?.invalidate()
         timer = nil
-        scrollTimer?.invalidate()
-        scrollTimer = nil
+        scrollTicker?.stop()
+        scrollTicker = nil
     }
 
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); updateTimer() }
-    override func viewDidHide() { super.viewDidHide(); updateTimer() }
+    override func viewDidHide() { super.viewDidHide(); updateTimer(); hover(nil) }
     override func viewDidUnhide() { super.viewDidUnhide(); updateTimer() }
 
     private var pulse: CGFloat { CGFloat(0.5 + 0.5 * sin(CACurrentMediaTime() * 4.5)) }
@@ -770,7 +1421,9 @@ final class AgentListView: NSView {
         for (i, (c, r)) in zip(cards, rects).enumerated() {
             let sr = r.offsetBy(dx: 0, dy: -scrollY)
             if sr.maxY < area.minY || sr.minY > area.maxY { continue }
-            drawCard(c, i, sr)
+            hits.append((sr, .select(i)))
+            hits.append((NSRect(x: sr.minX + 6, y: sr.minY + Self.pad - 2, width: Self.iconW + 8, height: Self.rowH + 4), .icon(i)))
+            if sr.insetBy(dx: -2, dy: -2).intersects(dirtyRect) { drawCard(c, i, sr) }
         }
         NSGraphicsContext.restoreGraphicsState()
         if style == .sidebar, let col = divider {
@@ -806,8 +1459,6 @@ final class AgentListView: NSView {
             fg.withAlphaComponent(0.7).setStroke()
             ring.stroke()
         }
-        hits.append((r, .select(i)))
-
         // 1行目：タブのアイコンと名前（分割していれば分割のしるし）
         let nameRow = NSRect(x: r.minX + 10, y: r.minY + Self.pad, width: r.width - 20, height: Self.rowH)
         // 承認待ちのタブは、アイコンと名前を薄い紫で点滅させる
@@ -868,25 +1519,15 @@ final class AgentListView: NSView {
         text(c.name, nameFont, nameCol, NSRect(x: nameX, y: nameRow.minY, width: nameRight - nameX, height: Self.rowH))
 
         // 2行目：AI の様子（AI がいなければ、動いているコマンドかフォルダ）
-        drawRow(c.row, i, NSRect(x: nameRow.minX, y: nameRow.maxY, width: nameRow.width, height: Self.rowH))
+        drawRow(c.row, NSRect(x: nameRow.minX, y: nameRow.maxY, width: nameRow.width, height: Self.rowH))
     }
 
-    private func drawRow(_ row: Row, _ card: Int, _ r: NSRect) {
+    private func drawRow(_ row: Row, _ r: NSRect) {
         let font = NSFont.systemFont(ofSize: 11)
         let mid = r.midY
         var x = r.minX
-        var right = r.maxX
+        let right = r.maxX
 
-        // 承認・拒否のボタン（右端）
-        if row.ask {
-            let deny = NSRect(x: right - 22, y: mid - 9, width: 22, height: 18)
-            let ok = NSRect(x: deny.minX - 26, y: mid - 9, width: 22, height: 18)
-            drawButton(ok, approve: true)
-            drawButton(deny, approve: false)
-            hits.append((ok, .approve(card, row.pane)))
-            hits.append((deny, .deny(card, row.pane)))
-            right = ok.minX - 6
-        }
         // AI のバッジ（欄の幅はどの AI でも同じ。様子の位置がそろう）
         if let k = row.kind {
             _ = AgentBadge.draw(k, image: row.image, x: x, midY: mid)
@@ -895,17 +1536,10 @@ final class AgentListView: NSView {
             _ = AgentBadge.draw(title: rk.title, color: rk.badgeColor, image: nil, x: x, midY: mid)
             x += AgentBadge.column + 6
         }
-        // 状態（考え中は弾む点、ほかは色の点）と名前。点の欄も同じ幅にする
+        // 状態（考え中は波打つ点：WaveDots、ほかは色の点）と名前。点の欄も同じ幅にする
         if let s = row.status {
             let col = s.color(palette)
-            if s == .thinking {
-                let t = CACurrentMediaTime()
-                for k in 0..<3 {
-                    let a = 0.3 + 0.7 * max(0, sin(t * 7 - Double(k) * 0.9))
-                    col.withAlphaComponent(CGFloat(a)).setFill()
-                    NSBezierPath(ovalIn: NSRect(x: x + CGFloat(k) * 5, y: mid - 1.5, width: 3, height: 3)).fill()
-                }
-            } else {
+            if s != .thinking {
                 let a: CGFloat = s == .approval ? 0.45 + 0.55 * pulse : 1
                 col.withAlphaComponent(a).setFill()
                 NSBezierPath(ovalIn: NSRect(x: x + 4.5, y: mid - 3, width: 6, height: 6)).fill()
@@ -930,32 +1564,6 @@ final class AgentListView: NSView {
             let col = row.ask ? (AgentStatus.approval.color(palette)) : fg.withAlphaComponent(0.6)
             text(row.text, font, col, NSRect(x: x, y: r.minY, width: right - x, height: r.height))
         }
-    }
-
-    private func drawButton(_ r: NSRect, approve: Bool) {
-        let shape = NSBezierPath(roundedRect: r, xRadius: 5, yRadius: 5)
-        let mark = NSBezierPath()
-        mark.lineWidth = 1.8
-        mark.lineCapStyle = .round
-        mark.lineJoinStyle = .round
-        if approve {
-            AgentStatus.approval.color(palette).setFill()
-            shape.fill()
-            mark.move(to: NSPoint(x: r.midX - 4, y: r.midY))
-            mark.line(to: NSPoint(x: r.midX - 1, y: r.midY + 3))
-            mark.line(to: NSPoint(x: r.midX + 4.5, y: r.midY - 3.5))
-            NSColor(white: 0.1, alpha: 0.9).setStroke()
-        } else {
-            fg.withAlphaComponent(0.3).setStroke()
-            shape.lineWidth = 1
-            NSBezierPath(roundedRect: r.insetBy(dx: 0.5, dy: 0.5), xRadius: 4.5, yRadius: 4.5).stroke()
-            mark.move(to: NSPoint(x: r.midX - 3, y: r.midY - 3))
-            mark.line(to: NSPoint(x: r.midX + 3, y: r.midY + 3))
-            mark.move(to: NSPoint(x: r.midX + 3, y: r.midY - 3))
-            mark.line(to: NSPoint(x: r.midX - 3, y: r.midY + 3))
-            fg.withAlphaComponent(0.85).setStroke()
-        }
-        mark.stroke()
     }
 
     static func globeImage(color: NSColor) -> NSImage? {
@@ -986,7 +1594,12 @@ final class AgentListView: NSView {
         }
         guard p.y >= topInset else { return }
         for (r, a) in hits.reversed() where r.contains(p) {
-            onAction?(a, r)
+            // アイコンは、ダブルクリックのときだけアイコンを替える（1回目はふつうにタブを選ぶ）
+            if case .icon(let i) = a, e.clickCount != 2 {
+                onAction?(.select(i))
+            } else {
+                onAction?(a)
+            }
             return
         }
     }

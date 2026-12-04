@@ -16,8 +16,9 @@ while true; do
     sleep 0.5   # 複数ファイルの書き込みが終わるのを少し待つ
     last=$(sig)
     echo "✦ $(date +%T) ビルド中..." | tee -a dev.log
-    pkill -x Terminail
+    # ビルドできてから入れかえる（失敗したときは、動いているものをそのまま使える）
     if bash build.sh >> dev.log 2>&1; then
+      pkill -x Terminail
       sleep 0.3
       open "build/Terminail.app"
       echo "✦ $(date +%T) 起動しました" | tee -a dev.log

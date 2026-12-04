@@ -94,7 +94,9 @@ final class Terminal {
     var version = "Terminail"
     /// 色の問い合わせ（OSC 10 文字 / 11 背景 / 12 カーソル）に答える色。nil なら答えない
     var colorFor: ((Int) -> (r: UInt8, g: UInt8, b: UInt8)?)?
-    private var inOSC = false
+    private var inOSC = false {
+        didSet { if !inOSC && oscBuf.capacity > 4096 { oscBuf = [] } }    // 大きなコピー（OSC 52）のあとは、ためていた場所も手放す
+    }
     private var oscBuf: [UInt8] = []
     var onScrollIntoHistory: (() -> Void)?
     var onHistoryChanged: (() -> Void)?
@@ -117,7 +119,10 @@ final class Terminal {
     private var priv: UInt8 = 0
     private var inter: UInt8 = 0
     private var u8need = 0
+    /// CSI の値のうち、「:」で前の値につながっているものの番号（SGR の 4:3 や 38:2::R:G:B）
+    private var subs = Set<Int>()
     private var u8acc: UInt32 = 0
+    private var u8min: UInt32 = 0      // その長さで書くべき、いちばん小さい文字（それより小さければ、むだに長い書き方）
 
     init(cols: Int, rows: Int, scrollback: Int) {
         self.cols = cols
@@ -289,26 +294,11 @@ final class Terminal {
                 }
             }
         }
-        func fitHeight(_ lines: inout [[Cell]], cursorRow: inout Int, history: Bool) {
-            if lines.count > nr {
-                // カーソルより下の行から削り、それでも足りなければ上の行を履歴へ
-                while lines.count > nr && lines.count - 1 > cursorRow { lines.removeLast() }
-                while lines.count > nr {
-                    let l = lines.removeFirst()
-                    if history { scrollback.append(Terminal.compact(l)); commit(l) }
-                    cursorRow -= 1
-                }
-            } else {
-                while lines.count < nr {
-                    if history, let l = scrollback.popLast() {
-                        commitSkip += 1
-                        lines.insert(l, at: 0)
-                        cursorRow += 1
-                    } else {
-                        lines.append(Array(repeating: Cell(), count: nc))
-                    }
-                }
-            }
+        func fitHeight(_ lines: inout [[Cell]], cursorRow: inout Int) {
+            // カーソルより下の行から削り、それでも足りなければ上の行を削る
+            while lines.count > nr && lines.count - 1 > cursorRow { lines.removeLast() }
+            while lines.count > nr { lines.removeFirst(); cursorRow -= 1 }
+            while lines.count < nr { lines.append(Array(repeating: Cell(), count: nc)) }
         }
 
         if var m = savedMain {
@@ -320,7 +310,7 @@ final class Terminal {
             saved.x = cur.x
             saved.y = cur.y
             var c = cy
-            fitHeight(&screen, cursorRow: &c, history: false)
+            fitHeight(&screen, cursorRow: &c)
             fitWidth(&screen)
             cy = max(0, min(c, nr - 1))
             cx = min(cx, nc - 1)
@@ -369,6 +359,11 @@ final class Terminal {
         for (i, row) in phys.enumerated() {
             if i == committed { bLL = logical.count; bOff = cur.count + commitPartial }
             let wrapped = Terminal.isWrapped(row)
+            // 折り返していない、カーソルより前の行（履歴のほとんど）は、写さずにそのまま使う
+            if !wrapped && cur.isEmpty && i < sb + cursor.y && row.allSatisfy({ $0.flags == 0 }) {
+                logical.append(Terminal.compact(row))
+                continue
+            }
             var cells = row
             if wrapped && cells.count < oldCols { cells += Array(repeating: Cell(), count: oldCols - cells.count) }
             if i == sb + cursor.y {
@@ -408,10 +403,11 @@ final class Terminal {
         var filler = Cell()
         filler.flags = F.filler
         for (li, line) in logical.enumerated() {
+            if li != curLL && li != bLL && line.count <= nc { out.append(line); continue }   // そのまま入る行
             var row: [Cell] = []
             var j = 0
             while j < line.count {
-                let isWide = line[j].attr & A.wide != 0 && j + 1 < line.count
+                let isWide = nc > 1 && line[j].attr & A.wide != 0 && j + 1 < line.count   // 幅1では半分ずつ折り返す
                 let w = isWide ? 2 : 1
                 if row.count + w > nc {
                     if row.count < nc { row.append(filler) }   // 全角が入りきらない：空きマスを残して次の行へ
@@ -523,7 +519,11 @@ final class Terminal {
             if b & 0xC0 == 0x80 {
                 u8acc = (u8acc << 6) | UInt32(b & 0x3F)
                 u8need -= 1
-                if u8need == 0 { put(u8acc) }
+                if u8need == 0 {
+                    // むだに長い書き方・サロゲート・範囲の外は、壊れた文字として扱う
+                    let bad = u8acc < u8min || (0xD800...0xDFFF).contains(u8acc) || u8acc > 0x10FFFF
+                    put(bad ? 0xFFFD : u8acc)
+                }
                 return
             }
             u8need = 0
@@ -532,9 +532,9 @@ final class Terminal {
         switch b {
         case 0x00..<0x20, 0x7F: control(b)
         case 0x20..<0x80: put(UInt32(b))
-        case 0xC2...0xDF: u8acc = UInt32(b & 0x1F); u8need = 1
-        case 0xE0...0xEF: u8acc = UInt32(b & 0x0F); u8need = 2
-        case 0xF0...0xF4: u8acc = UInt32(b & 0x07); u8need = 3
+        case 0xC2...0xDF: u8acc = UInt32(b & 0x1F); u8need = 1; u8min = 0x80
+        case 0xE0...0xEF: u8acc = UInt32(b & 0x0F); u8need = 2; u8min = 0x800
+        case 0xF0...0xF4: u8acc = UInt32(b & 0x07); u8need = 3; u8min = 0x10000
         default: put(0xFFFD)
         }
     }
@@ -557,6 +557,7 @@ final class Terminal {
         case 0x5B: // [
             state = .csi
             params.removeAll(keepingCapacity: true)
+            subs.removeAll(keepingCapacity: true)
             cur = -1; priv = 0; inter = 0
         case 0x5D:                                      // OSC：色の問い合わせにだけ答える（タイトル変更などは無視）
             state = .str
@@ -577,7 +578,8 @@ final class Terminal {
     private func csi(_ b: UInt8) {
         switch b {
         case 0x30...0x39: cur = min(99999, (cur < 0 ? 0 : cur) * 10 + Int(b - 0x30))
-        case 0x3A, 0x3B: params.append(cur); cur = -1
+        case 0x3A: params.append(cur); cur = -1; subs.insert(params.count)    // 次の値は「:」で区切られた続き
+        case 0x3B: params.append(cur); cur = -1
         case 0x3C...0x3F: priv = b
         case 0x20...0x2F: inter = b
         case 0x40...0x7E:
@@ -682,7 +684,7 @@ final class Terminal {
 
     /// OSC 10 / 11 / 12 の「?」（文字・背景・カーソルの色の問い合わせ）に、問い合わせと同じ終わり方で答える
     private func osc(bel: Bool) {
-        inOSC = false
+        defer { inOSC = false }
         if oscBuf.starts(with: [0x35, 0x32, 0x3B]) { clipboard(); return }
         guard let s = String(bytes: oscBuf, encoding: .utf8) else { return }
         let parts = s.split(separator: ";", omittingEmptySubsequences: false)
@@ -699,7 +701,8 @@ final class Terminal {
         case 25: cursorVisible = on
         case 47, 1047: if on { enterAlt() } else { exitAlt() }
         case 1049:
-            if on { saveCursor(); enterAlt() } else { exitAlt(); restoreCursor() }
+            // すでに別の画面にいるときの 1049 h では、メインの画面のカーソル位置を上書きしない
+            if on { if savedMain == nil { saveCursor() }; enterAlt() } else { exitAlt(); restoreCursor() }
         case 2004: bracketedPaste = on
         case 1000, 1002, 1003:
             if on { mouseMode = m; onInputModes?() } else if mouseMode == m { mouseMode = 0 }
@@ -727,6 +730,25 @@ final class Terminal {
         var i = 0
         while i < params.count {
             let v = max(0, params[i])
+            // 「:」でつながった続きの値（4:3、38:2:0:R:G:B など）
+            var sub: [Int] = []
+            var j = i + 1
+            while j < params.count && subs.contains(j) { sub.append(params[j]); j += 1 }
+            if !sub.isEmpty {
+                switch v {
+                case 4:                                 // 4:0 は下線なし。4:1〜5（波線なども）は下線
+                    if sub[0] == 0 { pen.attr &= ~A.underline } else { pen.attr |= A.underline }
+                case 38, 48:
+                    var color: UInt32?
+                    if sub[0] == 5, sub.count >= 2 { color = Col.idx(max(0, sub[1])) }
+                    else if sub[0] == 2, sub.count >= 5 { color = Col.rgb(sub[2], sub[3], sub[4]) }   // 2:色空間:R:G:B
+                    else if sub[0] == 2, sub.count == 4 { color = Col.rgb(sub[1], sub[2], sub[3]) }   // 2:R:G:B
+                    if let c = color { if v == 38 { pen.fg = c } else { pen.bg = c } }
+                default: break                          // 58:2::R:G:B（下線の色）などは使わない
+                }
+                i = j
+                continue
+            }
             switch v {
             case 0: pen = Cell()
             case 1: pen.attr |= A.bold
@@ -760,6 +782,9 @@ final class Terminal {
                     }
                 }
                 if let c = color { if v == 38 { pen.fg = c } else { pen.bg = c } }
+            case 58:                                    // 下線の色（使わないが、続きの値を別の指定と取り違えないように読み飛ばす）
+                if i + 1 < params.count && params[i + 1] == 5 { i += 2 }
+                else if i + 1 < params.count && params[i + 1] == 2 { i += i + 2 < params.count && params[i + 2] < 0 ? 5 : 4 }
             default: break
             }
             i += 1
@@ -846,7 +871,7 @@ final class Terminal {
     }
 
     private func scrollUp(_ n: Int) {
-        for _ in 0..<min(n, rows) {
+        for _ in 0..<min(n, bottom - top + 1) {
             let l = screen.remove(at: top)
             if top == 0 && savedMain == nil {
                 hiddenBelow = []
@@ -865,15 +890,24 @@ final class Terminal {
     }
 
     private func scrollDown(_ n: Int) {
-        for _ in 0..<min(n, rows) {
+        for _ in 0..<min(n, bottom - top + 1) {
             screen.remove(at: bottom)
             screen.insert(blankRow(), at: top)
         }
     }
 
+    /// 消す・ずらす範囲の境目 x で全角文字が割れるなら、その全角文字を両方とも消す（片割れが残らないように）
+    private func splitWide(at x: Int) {
+        guard x > 0, x < cols, screen[cy][x].attr & A.wideCont != 0 else { return }
+        setCell(x - 1, blank())
+        setCell(x, blank())
+    }
+
     private func eraseLine(_ m: Int) {
         let a = m == 0 ? cx : 0
         let b = m == 1 ? cx + 1 : cols
+        splitWide(at: a)
+        splitWide(at: b)
         let bc = blank()
         if a < min(b, cols) { for x in a..<min(b, cols) { setCell(x, bc) } }
     }
@@ -901,6 +935,8 @@ final class Terminal {
 
     private func insertChars(_ n: Int) {
         let n = min(n, cols - cx)
+        splitWide(at: cx)
+        splitWide(at: cols - n)          // 右端からはみ出して消える文字の境目
         let w = screen[cy][0].flags & F.wrapped
         screen[cy].removeLast(n)
         screen[cy].insert(contentsOf: Array(repeating: blank(), count: n), at: cx)
@@ -909,6 +945,8 @@ final class Terminal {
 
     private func deleteChars(_ n: Int) {
         let n = min(n, cols - cx)
+        splitWide(at: cx)
+        splitWide(at: cx + n)
         let w = screen[cy][0].flags & F.wrapped
         screen[cy].removeSubrange(cx..<(cx + n))
         screen[cy].append(contentsOf: Array(repeating: blank(), count: n))
@@ -922,6 +960,8 @@ final class Terminal {
     }
 
     private func eraseChars(_ n: Int) {
+        splitWide(at: cx)
+        splitWide(at: min(cols, cx + n))
         let bc = blank()
         for x in cx..<min(cols, cx + n) { setCell(x, bc) }
     }

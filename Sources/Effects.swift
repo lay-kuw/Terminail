@@ -4,16 +4,85 @@ import QuartzCore
 
 // MARK: - 演出エンジン
 //
-// 演出があるときだけ 60fps のタイマーが動き、終わったら止まる。
-// 粒子などは、ウィンドウの周りに置いた透明なオーバーレイウィンドウに描く。
+// 演出があるときだけ、画面の描き換え（ProMotion なら 120Hz）に合わせて動き、終わったら止まる。
+// 粒子などは、ウィンドウの周りに置いた透明なオーバーレイウィンドウに出す。
+// キラキラ・光の線・閉じた画面の写しは GPU のレイヤーで動かす（毎コマ描き直さない）。
+// ウィンドウが現れる・消えるときの粒子（数百個が曲線で集まる）だけは、そのコマごとに描く。
 
 protocol FXItem: AnyObject {
     var drawsOverlay: Bool { get }
     /// false を返したら終了
     func step(_ now: CFTimeInterval) -> Bool
-    /// 画面座標（左下原点）で描く
+    /// 画面座標（左下原点）で描く（レイヤーで動かすものは使わない）
     func draw(_ ctx: CGContext)
 }
+
+/// レイヤーで動かす演出。オーバーレイのレイヤーにつなぎ、コマごとに位置や濃さだけを変える
+protocol LayerFXItem: FXItem {
+    func attach(to root: CALayer)
+    /// origin：オーバーレイウィンドウの左下の画面座標（画面座標 − origin がレイヤーの座標）
+    func place(origin: CGPoint)
+    func detach()
+}
+
+extension LayerFXItem {
+    func draw(_ ctx: CGContext) {}
+}
+
+// MARK: - 画面の描き換えに合わせて呼ぶ
+
+/// 画面の描き換えのたびに呼ぶ（ProMotion の画面なら 120 回／秒）。macOS 14 より前は、画面の最大フレームレートのタイマー。
+/// fire が false を返すか、stop() で止まる
+final class Ticker: NSObject {
+    private var link: AnyObject?
+    private var timer: Timer?
+    private let fire: () -> Bool
+
+    private init(_ fire: @escaping () -> Bool) {
+        self.fire = fire
+        super.init()
+    }
+
+    /// screen：どの画面の描き換えに合わせるか（nil ならメインの画面）
+    static func start(screen: NSScreen?, _ fire: @escaping () -> Bool) -> Ticker {
+        let t = Ticker(fire)
+        let scr = screen ?? NSScreen.main
+        if #available(macOS 14.0, *), let scr {
+            let dl = scr.displayLink(target: t, selector: #selector(tick))
+            dl.add(to: .main, forMode: .common)
+            t.link = dl
+        } else {
+            let fps = Double(scr?.maximumFramesPerSecond ?? 60)
+            let tm = Timer(timeInterval: 1.0 / max(60, fps), repeats: true) { [weak t] _ in t?.tick() }
+            RunLoop.main.add(tm, forMode: .common)
+            t.timer = tm
+        }
+        return t
+    }
+
+    @objc private func tick() { if !fire() { stop() } }
+
+    func stop() {
+        if #available(macOS 14.0, *) { (link as? CADisplayLink)?.invalidate() }
+        link = nil
+        timer?.invalidate()
+        timer = nil
+    }
+}
+
+/// 前のコマからの時間を、60fps のコマ何個ぶんかで返す（コマごとに「残りの何割か近づく」動きを、フレームレートによらず同じ速さにする）
+struct FrameClock {
+    private var last = CACurrentMediaTime()
+    mutating func frames() -> CGFloat {
+        let now = CACurrentMediaTime()
+        defer { last = now }
+        return CGFloat(min(0.05, max(0.001, now - last)) * 60)
+    }
+    mutating func reset() { last = CACurrentMediaTime() }
+}
+
+/// 「1コマで残りの k だけ近づく」を、n コマぶんにした割合
+func approach(_ k: CGFloat, frames n: CGFloat) -> CGFloat { 1 - pow(1 - k, n) }
 
 final class OverlayWindow: NSWindow {
     init() {
@@ -33,6 +102,31 @@ final class OverlayWindow: NSWindow {
 final class OverlayView: NSView {
     weak var fx: FX?
     override var isOpaque: Bool { false }
+    /// レイヤーで動かす演出をのせる所（描いた絵の上に重ねる）
+    let sprites = CALayer()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+    }
+    required init?(coder: NSCoder) { fatalError("not supported") }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if sprites.superlayer == nil { layer?.addSublayer(sprites) }
+        sprites.frame = bounds
+        CATransaction.commit()
+    }
+
+    /// 描いた絵を手放す（しまっているあいだ、大きな透明の絵をメモリに残さない）
+    func dropImage() {
+        layer?.contents = nil
+        needsDisplay = false
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext, let fx, let win = window else { return }
         ctx.clear(bounds)
@@ -45,7 +139,8 @@ final class FX {
     private let overlay = OverlayWindow()
     private let canvas = OverlayView()
     private var items: [FXItem] = []
-    private var timer: Timer?
+    private var ticker: Ticker?
+    private var drew = false        // 前のコマで絵を描いた（描くものがなくなったら、一度だけ消す）
 
     init() {
         canvas.fx = self
@@ -65,40 +160,71 @@ final class FX {
             if f.isEmpty { f = scr }
             if overlay.isVisible { f = f.union(overlay.frame) }
             overlay.level = NSWindow.Level(rawValue: win.level.rawValue + 1)
-            if overlay.frame != f { overlay.setFrame(f, display: false) }
-            canvas.needsDisplay = true
+            if overlay.frame != f {
+                overlay.setFrame(f, display: false)
+                canvas.layoutSubtreeIfNeeded()
+                // もう動いている演出も、新しい範囲に合わせて置き直す（1コマだけずれて見えないように）
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                for it in items where it !== item { (it as? LayerFXItem)?.place(origin: f.origin) }
+                CATransaction.commit()
+            }
+            if let l = item as? LayerFXItem {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                l.attach(to: canvas.sprites)
+                l.place(origin: overlay.frame.origin)
+                CATransaction.commit()
+            } else {
+                canvas.needsDisplay = true
+            }
             if !overlay.isVisible {
                 canvas.displayIfNeeded()
                 overlay.orderFrontRegardless()
             }
         }
-        if timer == nil {
-            let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in self?.tick() }
-            RunLoop.main.add(t, forMode: .common)
-            timer = t
+        if ticker == nil {
+            ticker = Ticker.start(screen: win.screen) { [weak self] in self?.tick() ?? false }
         }
     }
 
-    private func tick() {
+    /// 1コマ進める。まだ動くものがあれば true
+    private func tick() -> Bool {
         let now = CACurrentMediaTime()
         let current = items
         var alive: [FXItem] = []
-        for it in current where it.step(now) { alive.append(it) }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let origin = overlay.frame.origin
+        for it in current {
+            if it.step(now) {
+                alive.append(it)
+                (it as? LayerFXItem)?.place(origin: origin)
+            } else {
+                (it as? LayerFXItem)?.detach()
+            }
+        }
+        CATransaction.commit()
         let added = items.filter { n in !current.contains { $0 === n } }   // step 中に追加された分
         items = alive + added
-        if items.contains(where: { $0.drawsOverlay }) {
-            canvas.needsDisplay = true
-        } else if overlay.isVisible {
+        // 絵で描くもの（ウィンドウが現れる・消えるときの粒子）があるときだけ、オーバーレイを描き直す
+        let drawing = items.contains { $0.drawsOverlay && !($0 is LayerFXItem) }
+        if drawing || drew { canvas.needsDisplay = true }
+        drew = drawing
+        if !items.contains(where: { $0.drawsOverlay }) && overlay.isVisible {
             overlay.orderOut(nil)
+            canvas.dropImage()
+            drew = false
         }
         if items.isEmpty {
-            timer?.invalidate()
-            timer = nil
+            ticker = nil
+            return false
         }
+        return true
     }
 
     fileprivate func drawItems(_ ctx: CGContext) {
-        for it in items where it.drawsOverlay {
+        for it in items where it.drawsOverlay && !(it is LayerFXItem) {
             ctx.saveGState()
             it.draw(ctx)
             ctx.restoreGState()
@@ -134,7 +260,7 @@ enum SummonKind: String, CaseIterable {
 final class SummonFX: FXItem {
     let kind: SummonKind
     let showing: Bool
-    private unowned let win: AppWindow
+    private let win: AppWindow      // 動いているあいだに閉じられても困らないように、終わるまで持っておく
     private let box: NSView
     private let colors: [CGColor]          // [0] はカーソル色。残りはキラキラに混ぜるテーマの色
     private var accent: CGColor { colors[0] }
@@ -457,7 +583,7 @@ final class SummonFX: FXItem {
 // MARK: - ビープでぶるっ
 
 final class ShakeFX: FXItem {
-    private unowned let win: NSWindow
+    private let win: NSWindow
     private let base: NSPoint
     private let start = CACurrentMediaTime()
     private static let keys: [CGFloat] = [0, -7, 6, -5, 4, -3, 2, -1, 0]
@@ -482,9 +608,44 @@ final class ShakeFX: FXItem {
     func draw(_ ctx: CGContext) {}
 }
 
-// MARK: - キラキラ（タイプ中は少し、エンターでは多めにはじける）
+// MARK: - キラキラの絵（GPU で動かすので、形は一度だけ描いておく）
 
-final class SparkFX: FXItem {
+enum SparkleImage {
+    /// 絵の中のキラキラの大きさ（腕の長さ）。レイヤーの拡大で、それぞれの大きさにする
+    static let radius: CGFloat = 5
+    static let side: CGFloat = radius * 2 + 2
+    private static var cache: [String: CGImage] = [:]
+
+    /// 色ごとに1枚（十字の光と、まん中の点）
+    static func image(_ c: CGColor) -> CGImage? {
+        let key = (c.components ?? []).map { String(format: "%.3f", $0) }.joined(separator: ",")
+        if let img = cache[key] { return img }
+        let scale: CGFloat = 3          // 拡大しても粗くならないように、細かめに描く
+        let px = Int(side * scale)
+        guard let ctx = CGContext(data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.scaleBy(x: scale, y: scale)
+        sparkle(ctx, side / 2, side / 2, radius, c)
+        let img = ctx.makeImage()
+        if cache.count > 64 { cache.removeAll() }
+        cache[key] = img
+        return img
+    }
+
+    /// キラキラ1つぶんのレイヤー
+    static func layer(_ c: CGColor) -> CALayer {
+        let l = CALayer()
+        l.contents = image(c)
+        l.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+        l.contentsScale = 3
+        return l
+    }
+}
+
+// MARK: - キラキラ（タイプ中は少し、カーソルからこぼれる）
+
+final class SparkFX: LayerFXItem {
     private var x, y, vx, vy: CGFloat
     private var life: Double = 0
     private let maxLife: Double
@@ -492,6 +653,7 @@ final class SparkFX: FXItem {
     private let phase: Double
     private let color: CGColor
     private var last = CACurrentMediaTime()
+    private var sprite: CALayer?
     var drawsOverlay: Bool { true }
 
     init(at p: CGPoint, color: CGColor, burst: Bool = false) {
@@ -525,17 +687,91 @@ final class SparkFX: FXItem {
         return life < maxLife
     }
 
-    func draw(_ ctx: CGContext) {
+    func attach(to root: CALayer) {
+        let l = SparkleImage.layer(color)
+        root.addSublayer(l)
+        sprite = l
+    }
+
+    func place(origin: CGPoint) {
+        guard let l = sprite else { return }
         let k = life / maxLife
         let tw = 0.5 + 0.5 * abs(sin(phase + life * 18))
-        ctx.setAlpha(CGFloat((1 - k) * tw))
-        sparkle(ctx, x, y, size * CGFloat(1 - k * 0.5) + 1, color)
+        l.position = CGPoint(x: x - origin.x, y: y - origin.y)
+        l.opacity = Float((1 - k) * tw)
+        let r = size * CGFloat(1 - k * 0.5) + 1
+        l.setAffineTransform(CGAffineTransform(scaleX: r / SparkleImage.radius, y: r / SparkleImage.radius))
     }
+
+    func detach() { sprite?.removeFromSuperlayer(); sprite = nil }
+}
+
+// MARK: - はじけるキラキラ（エンター・タブの切り替えなど）。CAEmitterLayer で GPU に任せる
+
+final class BurstFX: LayerFXItem {
+    private let at: CGPoint
+    private let count: Int
+    private let colors: [CGColor]          // [0] が多め（2/3）、[1] が少なめ（1/3）
+    private let start = CACurrentMediaTime()
+    private var emitter: CAEmitterLayer?
+    private static let life: Double = 1.1
+    var drawsOverlay: Bool { true }
+
+    /// count 個のキラキラを、at（画面座標）から一度にはじけさせる
+    init(at: CGPoint, count: Int, main: CGColor, sub: CGColor) {
+        self.at = at
+        self.count = count
+        self.colors = [main, sub]
+    }
+
+    func step(_ now: CFTimeInterval) -> Bool {
+        // はじけるのは最初の一瞬だけ。あとは出たキラキラが消えるのを待つ
+        // （止めるのはコマの合図のときなので、0.03 秒を過ぎた最初のコマで。出る数は設定の数の前後になる）
+        if now - start >= 0.03, let e = emitter, e.birthRate != 0 { e.birthRate = 0 }
+        return now - start < Self.life + 0.1
+    }
+
+    func attach(to root: CALayer) {
+        let e = CAEmitterLayer()
+        e.emitterPosition = .zero
+        e.emitterShape = .point
+        e.renderMode = .additive        // 重なったところは明るく光る
+        e.beginTime = CACurrentMediaTime()
+        let shares: [Float] = [2.0 / 3.0, 1.0 / 3.0]
+        e.emitterCells = zip(colors, shares).map { color, share in
+            let c = CAEmitterCell()
+            c.contents = SparkleImage.image(color)
+            c.contentsScale = 3
+            c.birthRate = Float(count) * share / 0.04     // 0.04 秒で count 個
+            c.lifetime = Float(0.85)
+            c.lifetimeRange = 0.25
+            c.velocity = 100                // 60fps で 1 コマ 0.8〜2.6 の速さ
+            c.velocityRange = 55
+            c.emissionRange = .pi * 2
+            c.yAcceleration = -150          // 少し落ちる
+            c.scale = 0.65                  // 腕の長さ 2〜4.5 くらい
+            c.scaleRange = 0.25
+            c.scaleSpeed = -0.3
+            c.alphaSpeed = -1.0
+            c.alphaRange = 0.4              // またたくように、濃さを少しずつちがえる
+            c.spinRange = 2
+            return c
+        }
+        root.addSublayer(e)
+        emitter = e
+    }
+
+    func place(origin: CGPoint) {
+        // レイヤーごと動かす（もう出ているキラキラも、いっしょに動くように）
+        emitter?.position = CGPoint(x: at.x - origin.x, y: at.y - origin.y)
+    }
+
+    func detach() { emitter?.removeFromSuperlayer(); emitter = nil }
 }
 
 // MARK: - 文字を消したとき、キラキラが吸い込まれていく
 
-final class SuckFX: FXItem {
+final class SuckFX: LayerFXItem {
     private let cx, cy: CGFloat          // 吸い込まれる先（消えた文字）
     private let ox, oy: CGFloat          // 出てくる場所（中心からのずれ）
     private let delay: Double
@@ -545,6 +781,7 @@ final class SuckFX: FXItem {
     private let phase: Double
     private let color: CGColor
     private let start = CACurrentMediaTime()
+    private var sprite: CALayer?
     var drawsOverlay: Bool { true }
 
     init(into center: CGPoint, color: CGColor) {
@@ -564,31 +801,45 @@ final class SuckFX: FXItem {
 
     func step(_ now: CFTimeInterval) -> Bool { now - start < delay + duration }
 
-    func draw(_ ctx: CGContext) {
+    func attach(to root: CALayer) {
+        let l = SparkleImage.layer(color)
+        l.opacity = 0
+        root.addSublayer(l)
+        sprite = l
+    }
+
+    func place(origin: CGPoint) {
+        guard let l = sprite else { return }
         let now = CACurrentMediaTime()
         let k = clamp01((now - start - delay) / duration)
-        guard k > 0 else { return }
+        guard k > 0 else { l.opacity = 0; return }
         let e = CGFloat(k * k)                       // だんだん速く吸い込まれる
         let ang = twist * e
         let rx = ox * cos(ang) - oy * sin(ang), ry = ox * sin(ang) + oy * cos(ang)
-        let x = cx + rx * (1 - e), y = cy + ry * (1 - e)
         let tw = 0.6 + 0.4 * sin(phase + now * 30)
         let appear = min(1, k / 0.2)
-        ctx.setAlpha(CGFloat(appear * tw) * (1 - e * 0.5))
-        sparkle(ctx, x, y, size * (1 - e * 0.7) + 0.6, color)
+        l.position = CGPoint(x: cx + rx * (1 - e) - origin.x, y: cy + ry * (1 - e) - origin.y)
+        l.opacity = Float(CGFloat(appear * tw) * (1 - e * 0.5))
+        let r = size * (1 - e * 0.7) + 0.6
+        l.setAffineTransform(CGAffineTransform(scaleX: r / SparkleImage.radius, y: r / SparkleImage.radius))
     }
+
+    func detach() { sprite?.removeFromSuperlayer(); sprite = nil }
 }
 
 
 // MARK: - 画面分割・タブの開け閉め
 
 /// 分割したとき：仕切りの線が、真ん中から両端へ光りながらのびて、ふわっと消える
-final class SplitBeamFX: FXItem {
+final class SplitBeamFX: LayerFXItem {
     private let a, b: CGPoint            // 線の両端（画面座標）
     private let color: CGColor
     private let start = CACurrentMediaTime()
     private static let grow = 0.24       // のびきるまで
     private static let fade = 0.4        // 消えるまで
+    private var group: CALayer?
+    private let glow = CAShapeLayer(), core = CAShapeLayer()
+    private let tips = [SparkleImage.layer(CGColor(gray: 1, alpha: 1)), SparkleImage.layer(CGColor(gray: 1, alpha: 1))]
     var drawsOverlay: Bool { true }
 
     init(from a: CGPoint, to b: CGPoint, color: CGColor) {
@@ -599,39 +850,55 @@ final class SplitBeamFX: FXItem {
 
     func step(_ now: CFTimeInterval) -> Bool { now - start < Self.grow + Self.fade }
 
-    func draw(_ ctx: CGContext) {
-        let t = CACurrentMediaTime() - start
-        let g = CGFloat(easeOut(clamp01(t / Self.grow)))
-        let f = clamp01((t - Self.grow) / Self.fade)
-        let mid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
-        let p0 = CGPoint(x: mid.x + (a.x - mid.x) * g, y: mid.y + (a.y - mid.y) * g)
-        let p1 = CGPoint(x: mid.x + (b.x - mid.x) * g, y: mid.y + (b.y - mid.y) * g)
-        ctx.setAlpha(CGFloat(1 - f))
-        ctx.setLineCap(.round)
-        // にじむ光と、白っぽい芯
-        ctx.setShadow(offset: .zero, blur: 12, color: color)
-        ctx.setStrokeColor(color)
-        ctx.setLineWidth(2.5)
-        ctx.move(to: p0); ctx.addLine(to: p1); ctx.strokePath()
-        ctx.setShadow(offset: .zero, blur: 0, color: nil)
-        ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.85))
-        ctx.setLineWidth(0.8)
-        ctx.move(to: p0); ctx.addLine(to: p1); ctx.strokePath()
-        // のびている先っぽにキラッ
-        if g < 1 {
-            let white = CGColor(gray: 1, alpha: 1)
-            sparkle(ctx, p0.x, p0.y, 4, white)
-            sparkle(ctx, p1.x, p1.y, 4, white)
-        }
+    func attach(to root: CALayer) {
+        let g = CALayer()
+        g.frame = root.bounds
+        // にじむ光（影でぼかす）と、白っぽい芯
+        glow.strokeColor = color
+        glow.lineWidth = 2.5
+        glow.lineCap = .round
+        glow.shadowColor = color
+        glow.shadowRadius = 6
+        glow.shadowOpacity = 1
+        glow.shadowOffset = .zero
+        core.strokeColor = CGColor(gray: 1, alpha: 0.85)
+        core.lineWidth = 0.8
+        core.lineCap = .round
+        for l in [glow, core] { l.frame = g.bounds; l.fillColor = nil; g.addSublayer(l) }
+        for t in tips { t.setAffineTransform(CGAffineTransform(scaleX: 0.8, y: 0.8)); g.addSublayer(t) }
+        root.addSublayer(g)
+        group = g
     }
+
+    func place(origin: CGPoint) {
+        let t = CACurrentMediaTime() - start
+        let gr = CGFloat(easeOut(clamp01(t / Self.grow)))
+        let f = clamp01((t - Self.grow) / Self.fade)
+        let mid = CGPoint(x: (a.x + b.x) / 2 - origin.x, y: (a.y + b.y) / 2 - origin.y)
+        let p0 = CGPoint(x: mid.x + (a.x - origin.x - mid.x) * gr, y: mid.y + (a.y - origin.y - mid.y) * gr)
+        let p1 = CGPoint(x: mid.x + (b.x - origin.x - mid.x) * gr, y: mid.y + (b.y - origin.y - mid.y) * gr)
+        let path = CGMutablePath()
+        path.move(to: p0)
+        path.addLine(to: p1)
+        glow.path = path
+        core.path = path
+        group?.opacity = Float(1 - f)
+        // のびている先っぽにキラッ
+        tips[0].position = p0
+        tips[1].position = p1
+        for tip in tips { tip.opacity = gr < 1 ? 1 : 0 }
+    }
+
+    func detach() { group?.removeFromSuperlayer(); group = nil }
 }
 
 /// 閉じた画面・タブ：最後の姿（カードにした写し）が、少し縮んで浮き上がりながら消えていく
-final class PoofFX: FXItem {
+final class PoofFX: LayerFXItem {
     private let image: CGImage
     private let rect: CGRect             // 画面座標
     private let start = CACurrentMediaTime()
     private static let duration = 0.32
+    private var card: CALayer?
     var drawsOverlay: Bool { true }
 
     init(image: CGImage, rect: CGRect) {
@@ -641,13 +908,24 @@ final class PoofFX: FXItem {
 
     func step(_ now: CFTimeInterval) -> Bool { now - start < Self.duration }
 
-    func draw(_ ctx: CGContext) {
+    func attach(to root: CALayer) {
+        let l = CALayer()
+        l.contents = image
+        l.contentsGravity = .resize
+        l.bounds = CGRect(origin: .zero, size: rect.size)
+        l.minificationFilter = .trilinear
+        root.addSublayer(l)
+        card = l
+    }
+
+    func place(origin: CGPoint) {
+        guard let l = card else { return }
         let k = CGFloat(easeOut(clamp01((CACurrentMediaTime() - start) / Self.duration)))
         let s = 1 - 0.07 * k
-        let w = rect.width * s, h = rect.height * s
-        let r = CGRect(x: rect.midX - w / 2, y: rect.midY - h / 2 + 8 * k, width: w, height: h)
-        ctx.setAlpha(1 - k)
-        ctx.interpolationQuality = .medium
-        ctx.draw(image, in: r)
+        l.position = CGPoint(x: rect.midX - origin.x, y: rect.midY + 8 * k - origin.y)
+        l.setAffineTransform(CGAffineTransform(scaleX: s, y: s))
+        l.opacity = Float(1 - k)
     }
+
+    func detach() { card?.removeFromSuperlayer(); card = nil }
 }

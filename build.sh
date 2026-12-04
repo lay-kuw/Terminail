@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 NAME="Terminail"
-APP="build/$NAME.app"
+OUT="build/$NAME.app"
 MODE="${1:-}"
 VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)
 
@@ -28,21 +28,25 @@ if [ "$MODE" = "uninstall" ]; then
            "$HOME/Library/Saved Application State/$ID.savedState" \
            "$HOME/Library/Caches/$ID"; do
     if [ -e "$p" ]; then
-      if rm -rf "$p"; then echo "✦ 削除: $p"; else echo "✗ 消せませんでした: $p" >&2; fi
+      if rm -rf "$p"; then echo "✦ Removed: $p"; else echo "✗ Could not remove: $p" >&2; fi
     fi
   done
-  echo "✦ アンインストールしました（ログファイル・通知の許可・ログイン項目は残っています）"
+  echo "✦ Uninstalled (log files, notification permission and login item are left as they are)"
   exit 0
 fi
 
-rm -rf "$APP"
+# 別の場所で作って、署名までできてから build/ のものと入れかえる（失敗しても、いま動いているアプリはそのまま使える）
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK" "${STAGE:-}"' EXIT      # 途中で失敗しても、作業用のフォルダを残さない
+APP="$WORK/$NAME.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 compile() {   # compile <arch> <出力先>
-  swiftc -O -swift-version 5 \
+  swiftc -O -wmo -swift-version 5 \
     -target "$1-apple-macos13.0" \
     Sources/*.swift \
     -framework AppKit -framework Carbon -framework QuartzCore -framework CoreText \
+    -Xlinker -dead_strip \
     -o "$2"
 }
 
@@ -54,23 +58,26 @@ strip -x "$APP/Contents/MacOS/Terminail"   # デバッグ用の情報を削っ�
 cp Info.plist "$APP/Contents/Info.plist"
 
 # アイコン：Resources/AppIcon.png から .icns を作る
-WORK="$(mktemp -d)"
 ICONSET="$WORK/AppIcon.iconset"
 mkdir -p "$ICONSET"
-for s in 16 32 128 256 512; do
-  sips -z $s $s Resources/AppIcon.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
-  sips -z $((s*2)) $((s*2)) Resources/AppIcon.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
-done
+# 同じ大きさの絵は1枚だけ入れる（32 = 16@2x、256 = 128@2x、512 = 256@2x）。1024 は元の絵をそのまま使う
+icon() { sips -z "$1" "$1" Resources/AppIcon.png --out "$ICONSET/icon_$2.png" >/dev/null; }
+icon 16 16x16; icon 32 16x16@2x; icon 64 32x32@2x
+icon 128 128x128; icon 256 128x128@2x; icon 512 256x256@2x
+cp Resources/AppIcon.png "$ICONSET/icon_512x512@2x.png"
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
-rm -rf "$WORK"
 
 # 強化ランタイム（--options runtime）付きで署名：ほかのプログラムがこのアプリにコードを差し込むのを防ぐ
 # 失敗したら隠さずに止める（署名できていないアプリを入れないように）
 if ! codesign --force --options runtime --sign - "$APP" 2>/dev/null; then
-  echo "✗ 署名に失敗しました（codesign）" >&2
+  echo "✗ Signing failed (codesign)" >&2
   exit 1
 fi
-echo "✦ できた: $APP ($(du -sh "$APP" | cut -f1))"
+mkdir -p build
+rm -rf "$OUT"
+mv "$APP" "$OUT"
+APP="$OUT"
+echo "✦ Built: $APP ($(du -sh "$APP" | cut -f1))"
 
 case "$MODE" in
   install)
@@ -78,10 +85,16 @@ case "$MODE" in
     mkdir -p "$DEST"
     pkill -x Terminail || true
     sleep 0.5
+    # Terminail の中で実行したときは、pkill が親のアプリを外すので、動いたまま（中の作業も止まらない）
+    RUNNING="$(pgrep -a -x Terminail || true)"
     rm -rf "$DEST/$NAME.app"
     cp -R "$APP" "$DEST/"
     open "$DEST/$NAME.app"
-    echo "✦ $DEST に入れて起動しました"
+    if [ -n "$RUNNING" ]; then
+      echo "✦ Installed to $DEST. Quit Terminail (⌘Q) and open it again to use the new version"
+    else
+      echo "✦ Installed to $DEST and opened"
+    fi
     ;;
   dmg)
     DMG="build/$NAME $VERSION.dmg"

@@ -5,7 +5,7 @@ import QuartzCore
 /// 細いレールの上を光の粒がすべり、速く動かすと尾を引いてのびる。止まって1秒ほどで消える。
 /// 右端にマウスを持っていくとレールが出て、光の粒をつかんで（レールをクリックして）動かせる。
 final class ScrollGlowView: NSView {
-    var color: NSColor = .white
+    var color: NSColor = .white { didSet { if color != oldValue { updateColors() } } }
     var topInset: CGFloat = 34
     /// マウスで動かしたとき（0 = いちばん古い、1 = 一番下）
     /// 2つ目は、クリックで飛んだとき true（すーっと移動）、つまんで動かしているとき false
@@ -22,9 +22,38 @@ final class ScrollGlowView: NSView {
     private var vel: CGFloat = 0
     private var alpha: CGFloat = 0
     private var lastKick: CFTimeInterval = -100
-    private var timer: Timer?
+    private var ticker: Ticker?
+    private var clock = FrameClock()
+
+    // 絵は GPU のレイヤーで：レール（細い線）、尾（色から透明へのグラデーション、影でにじませる）、光の粒
+    private let rail = CALayer()
+    private let tail = CAGradientLayer()
+    private let dot = CALayer()
 
     override var isFlipped: Bool { true }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        tail.shadowOffset = .zero
+        tail.shadowRadius = 5
+        tail.shadowOpacity = 1
+        tail.cornerRadius = 1.5
+        dot.shadowOffset = .zero
+        dot.shadowRadius = 5
+        dot.shadowOpacity = 1
+        for l in [rail, tail, dot] { l.opacity = 0; layer?.addSublayer(l) }
+        updateColors()
+    }
+    required init?(coder: NSCoder) { fatalError("not supported") }
+
+    private func updateColors() {
+        rail.backgroundColor = color.withAlphaComponent(0.18).cgColor
+        tail.colors = [color.cgColor, color.withAlphaComponent(0).cgColor]
+        tail.shadowColor = color.cgColor
+        dot.backgroundColor = NSColor.white.withAlphaComponent(0.9).cgColor
+        dot.shadowColor = color.cgColor
+    }
 
     /// 見えているときだけクリックを受ける（ふだんはターミナルの操作を邪魔しない）
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -70,78 +99,86 @@ final class ScrollGlowView: NSView {
     /// 位置を更新する。動いていないときは、そのまま飛ぶ（見えていないので）
     func setTarget(_ f: CGFloat) {
         target = max(0, min(1, f))
-        if timer == nil { pos = target }
+        if ticker == nil { pos = target }
     }
 
     /// 自分でスクロールした：光を出す
     func kick() {
         lastKick = CACurrentMediaTime()
-        guard timer == nil else { return }
-        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in self?.tick() }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        guard ticker == nil else { return }
+        clock.reset()
+        ticker = Ticker.start(screen: window?.screen) { [weak self] in self?.tick() ?? false }
     }
 
     /// タブを切り替えたときなど：すぐ消す
     func hide() {
-        timer?.invalidate()
-        timer = nil
+        ticker?.stop()
+        ticker = nil
         alpha = 0
         pos = target
-        needsDisplay = true
+        render()
     }
 
-    private func tick() {
+    override func removeFromSuperview() {
+        ticker?.stop()
+        ticker = nil
+        super.removeFromSuperview()
+    }
+
+    /// 1コマ進める。まだ動くなら true
+    private func tick() -> Bool {
+        let n = clock.frames()
         let prev = pos
         // スクロール自体がなめらかに動くので、光の粒はそれにほぼそのままついていく（二重にゆっくりにならないように）
-        pos += (target - pos) * (dragging ? 0.6 : 0.4)
-        vel = vel * 0.7 + (pos - prev) * 0.3
+        pos += (target - pos) * approach(dragging ? 0.6 : 0.4, frames: n)
+        // 速さは「60fps の1コマあたり」でそろえる（120Hz でも尾の長さが変わらないように）
+        vel += ((pos - prev) / n - vel) * approach(0.3, frames: n)
         let want: CGFloat = hovering || dragging || CACurrentMediaTime() - lastKick < 1 ? 1 : 0
-        alpha += (want - alpha) * (want > 0 ? 0.25 : 0.08)
+        alpha += (want - alpha) * approach(want > 0 ? 0.25 : 0.08, frames: n)
+        var running = true
         if alpha < 0.01 && abs(target - pos) < 0.0005 && !hovering && !dragging {
-            timer?.invalidate()
-            timer = nil
+            ticker = nil
             alpha = 0
             pos = target
+            running = false
         }
-        needsDisplay = true
+        render()
+        return running
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard alpha > 0.01, let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let x = bounds.maxX - 8
+    override func layout() {
+        super.layout()
+        render()
+    }
+
+    /// レイヤーの位置と濃さを、いまの状態に合わせる（描き直しはしない）
+    private func render() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         let top = topInset, bot = bounds.height - 46
-        guard bot > top + 20 else { return }
+        guard alpha > 0.01, bot > top + 20 else {
+            for l in [rail, tail, dot] { l.opacity = 0 }
+            return
+        }
+        let x = bounds.maxX - 8
         let py = top + pos * (bot - top)
-        let c = color
-
-        // レール
-        ctx.setStrokeColor(c.withAlphaComponent(0.18 * alpha).cgColor)
-        ctx.setLineWidth(1)
-        ctx.move(to: CGPoint(x: x, y: top))
-        ctx.addLine(to: CGPoint(x: x, y: bot))
-        ctx.strokePath()
-
+        let a = Float(alpha)
+        // このビューは上が 0（isFlipped）なので、レイヤーの座標もそれに合わせて置く
+        rail.frame = CGRect(x: x - 0.5, y: top, width: 1, height: bot - top)
+        rail.opacity = a
         // 尾（動いている向きの反対側にのびる）
         let len = 6 + min(60, abs(vel) * (bot - top) * 9)
-        let dir: CGFloat = vel < 0 ? 1 : -1
-        ctx.saveGState()
-        ctx.setShadow(offset: .zero, blur: 10, color: c.withAlphaComponent(alpha).cgColor)
-        ctx.setLineCap(.round)
-        ctx.setLineWidth(3)
-        let steps = 12
-        for i in 0..<steps {
-            let a = CGFloat(i) / CGFloat(steps), b = CGFloat(i + 1) / CGFloat(steps)
-            ctx.setStrokeColor(c.withAlphaComponent(alpha * (1 - a)).cgColor)
-            ctx.move(to: CGPoint(x: x, y: py + dir * len * a))
-            ctx.addLine(to: CGPoint(x: x, y: py + dir * len * b))
-            ctx.strokePath()
-        }
+        let down = vel < 0          // 上へ動いている → 尾は下へ
+        tail.frame = CGRect(x: x - 1.5, y: down ? py : py - len, width: 3, height: len)
+        tail.startPoint = CGPoint(x: 0.5, y: down ? 0 : 1)
+        tail.endPoint = CGPoint(x: 0.5, y: down ? 1 : 0)
+        tail.opacity = a
         // 光の粒（マウスが近くにあるときは、つかめるように少し大きく）
         let r: CGFloat = hovering || dragging ? 3.4 : 2.2
-        ctx.setFillColor(NSColor.white.withAlphaComponent(0.9 * alpha).cgColor)
-        ctx.fillEllipse(in: CGRect(x: x - r, y: py - r, width: r * 2, height: r * 2))
-        ctx.restoreGState()
+        dot.frame = CGRect(x: x - r, y: py - r, width: r * 2, height: r * 2)
+        dot.cornerRadius = r
+        dot.opacity = a
     }
 }
 

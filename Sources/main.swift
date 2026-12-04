@@ -153,6 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                                                             object: nil, suspensionBehavior: .deliverImmediately)
         if AgentHooks.consent == "on" { AgentHooks.install() }   // アプリの場所が変わっていても、hooks がここを指すように
         clearOldApprovals()
+        HookReply.sweep()
         newWindow()
         launched = true
         // AI モードで始める設定なら、ウィンドウが出てから hooks のことを一度だけ聞く
@@ -212,9 +213,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let styles = Set(config.strings("notify.style"))
         let time = Self.duration(took)
         if styles.contains("toast") {
-            let c = Colors(config)
-            toaster.show(icon: w.iconText(t), iconColor: w.tabColor(t), text: "\(cmd) finished · \(time)",
-                         fg: c.foreground, bg: c.background, near: w.window) { [weak self, weak w, weak t] in
+            var n = notice(w, t, nil)
+            n.title = "\(cmd) finished"
+            n.subtitle = "Took \(time)"
+            toaster.show(n, near: w.window) { [weak self, weak w, weak t] in
                 guard let w, let t else { return }
                 self?.focus(w, t)
             }
@@ -227,11 +229,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
-    private func focus(_ w: TermWindow, _ t: Tab) {
+    private func focus(_ w: TermWindow, _ t: Tab, pane: String? = nil) {
         hidden.removeAll { $0 === w }
         NSApp.activate(ignoringOtherApps: true)
         w.window.makeKeyAndOrderFront(nil)
-        w.select(tab: t)
+        w.select(tab: t, pane: pane)
+    }
+
+    /// 承認のボタン（カード）：その画面に答える。答えられなかったら、その画面を開く
+    private func answer(_ pane: String, _ request: Int, yes: Bool) {
+        for w in windows {
+            guard let sent = w.answer(paneID: pane, request: request, yes: yes) else { continue }
+            if !sent, let t = w.tabs.first(where: { $0.panes.contains { $0.view.paneID == pane } }) { focus(w, t, pane: pane) }
+            return
+        }
     }
 
     private func systemNotify(_ w: TermWindow, _ t: Tab, _ cmd: String, _ time: String) {
@@ -243,25 +254,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         postSystem(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 
-    /// 承認待ちの通知の種類（Approve / Deny のボタン付き）
-    private static let approvalCategory = "approval"
-    private static let approveAction = "approve", denyAction = "deny"
     private static func approvalID(_ paneID: String) -> String { "approval." + paneID }
 
-    /// macOS の通知を出す。初めてなら許可を頼んでから
-    private func postSystem(_ req: UNNotificationRequest) {
+    /// macOS の通知を出す。初めてなら許可を頼んでから。
+    /// still：出す直前にまだ出してよいか（許可を待っているあいだに承認待ちが終わっていたら出さない）
+    private func postSystem(_ req: UNNotificationRequest, still: @escaping () -> Bool = { true }) {
         guard Bundle.main.bundleIdentifier != nil else { return }
         let center = UNUserNotificationCenter.current()
-        if askedNotify { center.add(req); return }
+        let add = { [weak self] in
+            guard still() else { return }
+            center.add(req) { _ in
+                // 出しているあいだに承認待ちが終わっていたら、すぐ消す
+                DispatchQueue.main.async {
+                    guard let self, let pane = req.content.userInfo["pane"] as? String, self.postedApproval[pane] == nil else { return }
+                    center.removeDeliveredNotifications(withIdentifiers: [req.identifier])
+                }
+            }
+        }
+        if askedNotify { add(); return }
         center.delegate = self
-        let approve = UNNotificationAction(identifier: Self.approveAction, title: "Approve", options: [])
-        let deny = UNNotificationAction(identifier: Self.denyAction, title: "Deny", options: [.destructive])
-        center.setNotificationCategories([UNNotificationCategory(identifier: Self.approvalCategory, actions: [approve, deny],
-                                                                 intentIdentifiers: [], options: [])])
         center.requestAuthorization(options: [.alert, .sound]) { [weak self] ok, _ in
             DispatchQueue.main.async {
                 self?.askedNotify = true
-                if ok { center.add(req) }
+                if ok { add() }
             }
         }
     }
@@ -277,19 +292,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
-    /// AI の承認待ちを macOS の通知で知らせる（画面ごとに1つ。出し直すと置き換わる）
+    /// 画面ごとに、macOS の通知で出した承認待ち（要求の番号と中身）
+    private var postedApproval: [String: [String]] = [:]
+
+    /// AI の承認待ちを macOS の通知で知らせる（画面ごとに1つ。出し直すと置き換わる）。
+    /// バナーは長い中身を途中で切るので、ボタンはつけない。クリックでその画面を開いて答えてもらう
     private func systemApproval(_ w: TermWindow, _ t: Tab, _ p: Pane, _ a: AgentState) {
         let content = UNMutableNotificationContent()
-        content.title = "\(t.name) · \(a.kind.title) needs you"
-        content.body = a.request.isEmpty ? "Waiting for your OK" : String(a.request.prefix(200))
-        content.sound = .default
-        content.categoryIdentifier = Self.approvalCategory
-        content.userInfo = ["seq": w.seq, "slot": t.slot, "pane": p.view.paneID]
-        postSystem(UNNotificationRequest(identifier: Self.approvalID(p.view.paneID), content: content, trigger: nil))
+        let paneID = p.view.paneID, request = String(a.requestID)
+        content.title = "\(t.name) · \(a.kind.title) " + (a.asking ? "has a question" : "needs you")
+        let what = a.asking || a.requestDetail.isEmpty ? a.request : [a.requestTool, a.requestDetail].filter { !$0.isEmpty }.joined(separator: ": ")
+        content.body = what.isEmpty ? (a.asking ? "Answer in the tab" : "Waiting for your OK") : String(what.prefix(200)) + (what.count > 200 ? "…" : "")
+        if !a.asking { content.subtitle = a.requestNote }
+        let mark = [request, content.title, content.subtitle, content.body]
+        let before = postedApproval[paneID]
+        guard mark != before else { return }
+        content.sound = before?.first == request ? nil : .default       // 同じ要求の出し直しでは、音を鳴らさない
+        postedApproval[paneID] = mark
+        content.userInfo = ["seq": w.seq, "slot": t.slot, "pane": paneID]
+        postSystem(UNNotificationRequest(identifier: Self.approvalID(paneID), content: content, trigger: nil)) { [weak self, weak p] in
+            self?.postedApproval[paneID] == mark && p?.agent?.status == .approval && p?.agent?.answered == false
+        }
     }
 
     /// 承認待ちが終わった（Terminail で答えた・AI が先に進んだ）：その通知を消す
     private func removeSystemApproval(_ paneID: String) {
+        postedApproval[paneID] = nil
         guard askedNotify else { return }
         let id = Self.approvalID(paneID)
         let center = UNUserNotificationCenter.current()
@@ -303,28 +331,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         done([.banner, .sound])
     }
 
-    /// 通知をクリックしたら、そのタブを前に出す。承認待ちの Approve / Deny なら、その画面に答える
+    /// 通知をクリックしたら、そのタブ（承認待ちなら、その画面）を前に出す
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler done: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
-        let action = response.actionIdentifier
         DispatchQueue.main.async { [weak self] in
+            defer { done() }
             guard let self else { return }
-            if action == Self.approveAction || action == Self.denyAction {
-                if let pane = info["pane"] as? String {
-                    for w in self.windows { w.answer(paneID: pane, yes: action == Self.approveAction) }
-                }
-                done()
-                return
-            }
             if let seq = info["seq"] as? Int, let w = self.windows.first(where: { $0.seq == seq }) {
-                if let slot = info["slot"] as? Int, let t = w.tabs.first(where: { $0.slot == slot }) {
+                if let pane = info["pane"] as? String, let t = w.tabs.first(where: { $0.panes.contains { $0.view.paneID == pane } }) {
+                    self.focus(w, t, pane: pane)
+                } else if let slot = info["slot"] as? Int, let t = w.tabs.first(where: { $0.slot == slot }) {
                     self.focus(w, t)
-                } else {
-                    self.focus(w, w.tabs[0])
+                } else if let t = w.tabs.first {
+                    self.focus(w, t)
                 }
             }
-            done()
         }
     }
 
@@ -399,7 +421,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     @objc private func agentHook(_ n: Notification) {
         guard let info = n.userInfo, let e = AgentHookEvent(info) else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, let (w, t, p) = self.hookTarget(e) else { return }
+            guard let self else { return }
+            guard let (w, t, p) = self.hookTarget(e) else {
+                // 宛て先がわからない Codex の承認は、待たせずに端末へ返す（つないで、すぐ離れる）
+                if e.kind == .codex && !e.reply.isEmpty { _ = HookReply.Line(e.reply, shell: 0, server: true, update: { _, _ in }) }
+                return
+            }
             w.deliverHook(e, t, p)
         }
     }
@@ -438,7 +465,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         return inCwd.count == 1 ? bind(inCwd[0]) : nil
     }
 
-    /// AI の様子が変わった：承認待ちはトースト（承認・拒否のボタン付き）、完了は知らせる設定ならトースト
+    /// 知らせのカードの見出し（タブのアイコン・プロジェクトの名前）と、テーマに合わせた明るさ
+    private func notice(_ w: TermWindow, _ t: Tab, _ p: Pane?) -> Notice {
+        var n = Notice()
+        n.tabIcon = w.iconText(t)
+        n.tabColor = w.tabColor(t)
+        let pane = p ?? t.panes[max(0, min(t.focus, t.panes.count - 1))]
+        if let dir = pane.view.pty.currentDirectory {
+            n.project = dir == NSHomeDirectory() ? "~" : (dir as NSString).lastPathComponent
+        }
+        if n.project.isEmpty { n.project = t.name }
+        let bg = Colors(config).background.usingColorSpace(.sRGB) ?? .black
+        n.dark = 0.299 * bg.redComponent + 0.587 * bg.greenComponent + 0.114 * bg.blueComponent < 0.5
+        return n
+    }
+
+    /// 承認待ち・質問のカード。承認なら何をしようとしているかと Deny / Approve、質問なら質問の文と Open Terminail
+    private func approvalNotice(_ w: TermWindow, _ t: Tab, _ p: Pane, _ a: AgentState) -> (Notice, (Int) -> Void) {
+        var n = notice(w, t, p)
+        n.badge = a.kind.title
+        n.badgeColor = AgentStatus.approval.color(Colors(config).palette)
+        let key = p.view.paneID
+        if a.asking {
+            // 質問は、選択肢やプレビューを AI の画面で見て答えてもらう
+            n.title = a.request.isEmpty ? "Has a question for you" : a.request
+            n.subtitle = "Answer in the tab"
+            n.choices = [Notice.Choice(label: "Open Terminail")]
+            return (n, { [weak self, weak w, weak t] _ in
+                guard let w, let t else { return }
+                self?.focus(w, t, pane: key)
+            })
+        }
+        if !a.requestTool.isEmpty {
+            n.title = "Wants to use \(a.requestTool)"
+            n.subtitle = a.requestNote
+            n.detailLabel = a.requestTool
+            n.detail = a.requestDetail.isEmpty ? a.request : a.requestFull
+        } else {
+            n.title = "Needs your OK"
+            n.detail = a.request
+        }
+        // 中身が長すぎて全部は届いていないとき・ボタンで答えてよい要求でないときは、タブで見て答えてもらう
+        let long = a.requestCut
+        if long || !a.direct {
+            n.subtitle = [n.subtitle, long ? "Too long to show here. Check it in the tab" : "Answer in the tab"].filter { !$0.isEmpty }.joined(separator: "\n")
+            n.choices = [Notice.Choice(label: "Open Terminail")]
+            return (n, { [weak self, weak w, weak t] _ in
+                guard let w, let t else { return }
+                self?.focus(w, t, pane: key)
+            })
+        }
+        // 押したときに、まだこの要求が待っていれば答える（ちがえば、その画面を開く）
+        let request = a.requestID
+        n.choices = [Notice.Choice(label: "Deny", tone: .deny), Notice.Choice(label: "Approve", tone: .approve, afterReading: true)]
+        return (n, { [weak self] i in self?.answer(key, request, yes: i == 1) })
+    }
+
+    /// いままさにそのタブを見ているか（Terminail が前でも、別のタブを見ているなら知らせる）
+    private func looking(_ w: TermWindow, _ t: Tab) -> Bool {
+        NSApp.isActive && w.window.isKeyWindow && w.window.isVisible && w.isShowing(t)
+    }
+
+    private func showApproval(_ w: TermWindow, _ t: Tab, _ p: Pane, _ a: AgentState) {
+        let (n, answer) = approvalNotice(w, t, p, a)
+        let key = p.view.paneID
+        // 答えずに閉じたら、端末の承認画面に任せる
+        let close: () -> Void = { [weak w, weak p] in if let p { w?.letGo(p) } }
+        toaster.show(n, near: w.window, key: key, onChoice: answer, onClose: close) { [weak self, weak w, weak t] in
+            guard let w, let t else { return }
+            self?.focus(w, t, pane: key)
+        }
+    }
+
+    /// AI の様子が変わった：承認待ち・質問はカード（ボタンつき）、完了・エラーは知らせる設定ならカード
     private func agentStatus(_ w: TermWindow, _ t: Tab, _ p: Pane, _ s: AgentStatus) {
         let key = p.view.paneID
         if s != .approval {
@@ -447,33 +546,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         updateAgentBadge()
         guard let a = p.agent else { return }
-        // いままさにその AI を見ているなら、トーストは出さない
-        let looking = NSApp.isActive && w.window.isKeyWindow && w.window.isVisible && (w.agentMode || w.isShowing(t))
-        guard !looking else { return }
+        // いままさにそのタブを見ているなら、知らせない（Codex は、端末の承認画面で答えてもらう）
+        if s == .approval && a.kind == .codex && (looking(w, t) || !config.strings("notify.approval").contains("toast")) {
+            w.letGo(p)
+            toaster.dismiss(key: key)
+        }
+        guard !looking(w, t) else { return }
         let c = Colors(config)
+        var n = notice(w, t, p)
+        n.badge = a.kind.title
+        n.badgeColor = s.color(c.palette)
+        let open: () -> Void = { [weak self, weak w, weak t] in
+            guard let w, let t else { return }
+            self?.focus(w, t, pane: key)
+        }
         switch s {
         case .approval:
+            // 少しだけ待ってから知らせる（すぐに自動で通った承認や、画面の一瞬の見えかたで、知らせが出ては消えないように。
+            // 待っているあいだに届いた中身もいっしょに出せる）。出したあとに中身が替われば、同じカードを置きかえる
             let styles = Set(config.strings("notify.approval"))
-            if styles.contains("system") { systemApproval(w, t, p, a) }
-            guard styles.contains("toast") else { break }
-            let text = "\(t.name) needs you" + (a.request.isEmpty ? "" : " · " + String(a.request.prefix(48)))
-            toaster.show(icon: w.iconText(t), iconColor: s.color(c.palette), text: text, fg: c.foreground, bg: c.background,
-                         near: w.window,
-                         actions: [ToastAction(title: "Approve", primary: true) { [weak w] in w?.answer(paneID: key, yes: true) },
-                                   ToastAction(title: "Deny", primary: false) { [weak w] in w?.answer(paneID: key, yes: false) }],
-                         key: key) { [weak self, weak w, weak t] in
-                guard let w, let t else { return }
-                self?.focus(w, t)
+            let request = a.requestID
+            let shown = toaster.showing(key: key) || postedApproval[key]?.first == String(request)
+            DispatchQueue.main.asyncAfter(deadline: .now() + (shown ? 0 : 0.8)) { [weak self, weak w, weak t, weak p] in
+                guard let self, let w, let t, let p, let a = p.agent, a.status == .approval, a.requestID == request, !a.answered,
+                      !self.looking(w, t) else { return }
+                if styles.contains("system") { self.systemApproval(w, t, p, a) }
+                if styles.contains("toast") { self.showApproval(w, t, p, a) }
             }
+        case .error where Set(config.strings("notify.style")).contains("toast"):
+            n.title = "Stopped \(s.face)"
+            n.subtitle = a.doing
+            toaster.show(n, near: w.window, key: key, onClick: open)
         case .done where Set(config.strings("notify.style")).contains("toast"):
-            toaster.show(icon: w.iconText(t), iconColor: s.color(c.palette), text: "\(t.name) · \(a.kind.title) is done \(s.face)",
-                         fg: c.foreground, bg: c.background, near: w.window) { [weak self, weak w, weak t] in
-                guard let w, let t else { return }
-                self?.focus(w, t)
-            }
+            n.title = "Done \(s.face)"
+            n.subtitle = a.prompt.isEmpty ? "" : "“" + a.prompt + "”"
+            toaster.show(n, near: w.window, key: key, onClick: open)
         default:
             break
         }
+    }
+
+    /// 画面が閉じた：その画面の知らせ（カード・macOS の通知）を消して、その画面の会話も忘れる
+    private func panesGone(_ ids: [String]) {
+        for id in ids {
+            toaster.dismiss(key: id)
+            removeSystemApproval(id)
+        }
+        let gone = Set(ids)
+        hookSessions = hookSessions.filter { !gone.contains($0.value) }
+        updateAgentBadge()
     }
 
     /// 裏にいるあいだ、Dock のアイコンに承認待ちの数を出す
@@ -510,6 +631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         w.onClosed = { [weak self] w in self?.windowClosed(w) }
         w.onCommandFinished = { [weak self] w, t, cmd, took in self?.commandFinished(w, t, cmd, took) }
         w.onAgentStatus = { [weak self] w, t, p, s in self?.agentStatus(w, t, p, s) }
+        w.onPanesGone = { [weak self] ids in self?.panesGone(ids) }
         w.setAgentMode(config.bool("agent.mode"))     // 新しいウィンドウは、設定のモードで始める
         return w
     }
@@ -704,6 +826,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard !shown.isEmpty, !fx.isSummoning, !hiding else { return }
         hiding = true
         hidden = shown
+        // 演出の終わりの知らせが届かなくても、しまう操作ができなくならないように
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.hiding = false }
         var left = shown.count
         for w in shown {
             let anim = SummonFX(kind: lastKind, showing: false, window: w.window, box: w.box,
@@ -753,10 +877,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let n = max(0, min(80, config.int("fx.enter_sparkles", 0, 80)))
         let accent = w.accent.cgColor
         let white = w.sparklesTinted ? accent : CGColor(gray: 1, alpha: 1)
-        let pt = CGPoint(x: r.midX, y: r.midY)
-        for i in 0..<n {
-            fx.add(SparkFX(at: pt, color: i % 3 == 0 ? white : accent, burst: true), near: w.window)
-        }
+        guard n > 0 else { return }
+        fx.add(BurstFX(at: CGPoint(x: r.midX, y: r.midY), count: n, main: accent, sub: white), near: w.window)
     }
 
     /// 文字を消したとき：まわりのキラキラが、消えた文字に吸い込まれていく
@@ -785,11 +907,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 fx.add(SparkFX(at: pt, color: i % 3 == 0 ? white : accent, burst: true), near: w.window)
             }
         case let .sparkle(r, n, tint):
-            let pt = CGPoint(x: r.midX, y: r.midY)
-            let main = tint?.cgColor ?? accent
-            for i in 0..<n {
-                fx.add(SparkFX(at: pt, color: i % 3 == 0 ? white : main, burst: true), near: w.window)
-            }
+            guard n > 0 else { return }
+            fx.add(BurstFX(at: CGPoint(x: r.midX, y: r.midY), count: n, main: tint?.cgColor ?? accent, sub: white), near: w.window)
         }
     }
 
@@ -951,6 +1070,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func reloadConfig() {
         config = Config.load()
+        TerminalView.forgetMissingFonts()
         applyConfig()
         registerHotKey()
         updateSecureInput()

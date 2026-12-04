@@ -45,14 +45,14 @@
 - **⌨️ Summon with a hotkey**: `⌥ Space` shows or hides every window at once, with a fade / particle / glitch entrance
 - **✦ Tabs**: each tab gets an icon (✦ ☾ ♪ ♡ ...) and its own color. With 2+ tabs, the window edge glows in the tab's color
 - **◫ Split panes**: `⌘W` splits a tab into two panes, side by side or stacked. Each tab splits on its own
-- **🤖 AI mode**: `⌘\` lines your tabs up on the left and shows what Claude Code, Codex and Antigravity CLI are doing in each one: thinking, done, or waiting for your OK. Approve right from the list
+- **🤖 AI mode**: `⌘\` lines your tabs up on the left and shows what Claude Code, Codex and Antigravity CLI are doing in each one: thinking, done, or waiting for your OK. Click to jump straight to the one that needs you
 - **💖 Playful bits**: sparkles when you type, press Enter, or delete. The cursor glides, the screen wiggles on a bell, the cursor "breathes" when you're idle, and tabs and panes pop in and poof away with a little sparkle
 - **🌠 Gliding-light scrollbar**: a little light slides along the right edge to show where you are. You can grab it and drag, too
 - **🔔 Long-command alerts**: when a command finishes in a tab you aren't looking at, a toast, the Dock, and the tab icon let you know
 - **🔍 Search & 📝 logging**: search through everything, including scrollback. Record any pane to a text file
 - **🔒 Security**: Secure Keyboard Entry, and pasted text can't sneakily run commands
 - **🇯🇵 Japanese input**: full IME support, with Menlo + Hiragino as the default fonts
-- **⚡ Light**: almost nothing runs while idle. Only the lines that changed are redrawn
+- **⚡ Light**: almost nothing runs while idle. Only the lines that changed are redrawn. Animations follow your display's refresh rate (120Hz on ProMotion), and sparkles and glows run on the GPU
 
 <p align="center">
   <img src="Resources/ai-agent.gif" width="800" alt="AI mode: tab cards on the left show each agent thinking, waiting for you, or connected over SSH">
@@ -74,6 +74,7 @@ bash build.sh install
 
 This builds the app, puts it in `~/Applications/Terminail.app`, and launches it. Yay ٩(ˊᗜˋ*)و
 To start it at login, add it in System Settings → General → Login Items.
+To make a disk image to share (`build/Terminail <version>.dmg`), run `bash build.sh dmg`.
 
 > **Note**
 > The bundle identifier is `io.github.lay-kuw.terminail`, and the config folder is `~/.config/terminail`.
@@ -116,6 +117,7 @@ To start it at login, add it in System Settings → General → Login Items.
 - `tab-style = pill` (default): round tabs with an icon and a name, to the right of the traffic lights
 - `tab-style = dots`: icons lined up in the middle of the traffic-light row, with the current tab's name below
 - Icons go ✦ ☾ ♪ ♡ ... in the order tabs are opened (`tab-icons = symbol`). You can also pick `none` or `custom` (`tab-icon-list = ★, ☆, ♠`)
+- Double-click a tab's icon to switch it to the next one (its color changes with it). This works in the AI mode list too
 - When you're back to one tab, it resets to the starting look (✦, white)
 
 </details>
@@ -144,17 +146,20 @@ To start it at login, add it in System Settings → General → Login Items.
 - `⌘\` switches between the normal layout and AI mode. In AI mode your tabs line up on the left, and the terminal sits to the right of them, looking just the same as usual
 - Each window has its own mode: `⌘\` switches only the window in front. `agent-mode = true` in the config makes Terminail start, and every new window open, in AI mode
 - Each tab card shows its icon and folder, which AI is running (Claude, Codex or Antigravity), and what it is up to. While an agent is thinking, the card also counts how long it has been thinking
-- Statuses: **Hello World ₍ᐢ. .ᐢ₎♡** (just started), **Thinking** (bouncing dots), **Needs you** (the tab glows light purple with a little sparkle, waiting for your OK), **Your turn**, **Done** (with a little sparkle), **Error**
-- When an agent asks for permission, ✓ / ✕ buttons show up on its card. ✓ presses Enter (the option it already has selected, normally "yes, just this once") and ✕ presses Esc. There is no "always allow" button on purpose
+- Statuses: **Hello World ₍ᐢ. .ᐢ₎♡** (just started), **Thinking** (dots that ripple like a wave), **Needs you** (the tab glows light purple with a little sparkle, waiting for your OK), **Your turn**, **Done** (with a little sparkle), **Error**
+- When an agent asks for permission, click its card to go to the pane that's asking and answer there
+- Hover a card and it lights up softly, like glass, in its tab color
 - Each card is two lines and keeps the same height whatever the agent is doing. With lots of tabs, scroll the list with your mouse or trackpad. A split tab shows the pane that needs you most. Splitting itself is off while you are in AI mode
 - In AI mode, `⌘L` peeks at every agent in a bigger glass panel. Click a card, or move with the arrow keys and press `Return`, to jump to that tab
 - In the normal layout, tabs still get a small mark: bouncing dots while thinking, a pulsing dot and glowing icon when an agent needs you
-- If an agent needs you while you are looking elsewhere, a toast with **Approve** / **Deny** pops up, and the Dock icon shows how many are waiting
-- `notify-approval` picks how you're asked: `toast` (default), `system` (a macOS notification with **Approve** / **Deny** buttons), or both (`toast, system`). Once you answer in Terminail, or the agent moves on, the notification goes away by itself
-  - To keep the buttons visible, set Terminail's notifications to **Alerts** in System Settings → Notifications → Terminail (with **Banners**, hover over the notification and open **Options**)
+- If an agent needs you in a tab you aren't looking at (even while Terminail is in front), a card pops up at the top right showing what it wants to do (the tool, what it's for, and the command with its folder, or the file with its changes), and the Dock icon shows how many are waiting
+  - **Approve** and **Deny** answer that exact request (Claude Code and Codex, with hooks on): allow it once, or stop it. Nothing is typed into your terminal, and there is no "always allow" button on purpose. Answer in the terminal instead and the card goes away. Long commands and edits scroll inside the card, and **Approve** lights up once you reach the end. Codex asks in its tab instead when you open the tab, close the card, or don't answer within 2 minutes. Antigravity and anything the card can't check or show in full get an **Open Terminail** button
+  - When the agent asks you a question with options to pick from (Claude Code, or Codex in Plan mode), the card shows the question with an **Open Terminail** button. You answer in the tab, where you can see every option
+  - Hover a card and click **×** to close it without answering. When one card goes away, the ones below slide up
+- `notify-approval` picks how you're asked: `toast` (default), `system` (a macOS notification; click it to go to the pane that's asking), or both (`toast, system`). Once you answer in Terminail, or the agent moves on, the notification goes away by itself
 - Closing the last window (red button or `exit` in the last tab) quits Terminail completely, stopping any running agents. `⌘Q` asks before stopping running agents
 - **Which AI**: Terminail looks at the program running in each pane: `claude`, `codex` and `agy` (Antigravity CLI)
-- **Hooks**: the first time you turn on AI mode, Terminail asks to add small hooks to those tools' settings (`~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.gemini/config/hooks.json`). Your other settings stay as they are, and the original file is saved next to it as `*.terminail-backup`. With hooks, Terminail knows the moment an agent is thinking, done or needs you. Without them, it reads the screen instead. Codex asks you once to trust the new hooks (`/hooks`)
+- **Hooks**: the first time you turn on AI mode, Terminail asks to add small hooks to those tools' settings (`~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.gemini/config/hooks.json`). Your other settings stay as they are, and the original file is saved next to it as `*.terminail-backup`. With hooks, Terminail knows the moment an agent is thinking, done or needs you. It also shows when an agent hands work to a subagent or compacts the conversation, and marks it **Error** when it stops on an API error. Without hooks, it reads the screen instead. Codex asks you once to trust the new hooks (`/hooks`)
 - To be asked about hooks again, delete `~/.config/terminail/agent-hooks`
 - **Icons**: each agent gets a small name badge. To use your own pictures, point `agent-icon-claude`, `agent-icon-codex` and `agent-icon-antigravity` at image files on your Mac
 
@@ -192,7 +197,7 @@ When a command that took `notify-after` seconds or more (default 10) finishes, T
 
 | Value in `notify` | How you're told |
 |---|---|
-| `toast` | A small round notice at the top right of the screen. Click it to jump to that tab |
+| `toast` | A card at the top right of the screen, styled like a macOS notification. Click it to jump to that tab |
 | `dock` | The Dock icon bounces and a badge shows how many finished |
 | `tab` | That tab's icon keeps glowing (until you look at it) |
 | `system` | A macOS notification (asks for permission the first time) |
@@ -328,13 +333,13 @@ agent-mode = false
 # agent-icon-antigravity = ~/Pictures/antigravity.png
 
 # Tell you when a long command finishes (only for tabs and windows you aren't looking at)
-# toast (small, top right) / system (macOS notification) / dock (Dock bounce) / tab (glowing tab icon) / off
+# toast (card at the top right) / system (macOS notification) / dock (Dock bounce) / tab (glowing tab icon) / off
 # Combine as many as you like (e.g. notify = toast, tab)
 notify = toast, dock, tab
 # How many seconds counts as "long"
 notify-after = 10
-# Tell you when an AI agent is waiting for your OK, with Approve / Deny buttons
-# toast (small, top right) / system (macOS notification) / off. Combine them if you like
+# Tell you when an AI agent is waiting for your OK
+# toast (card at the top right) / system (macOS notification) / off. Combine them if you like
 notify-approval = toast
 
 # The cursor gently breathes when you leave it alone: breathe / off
@@ -446,7 +451,7 @@ Every time you edit something in `Sources/`, it rebuilds and relaunches by itsel
 │   ├── PTY.swift           Starting the shell and talking to it
 │   ├── Effects.swift       Entrance animations, sparkles, the wiggle
 │   ├── ScrollGlow.swift    Gliding-light scrollbar, back-to-newest button
-│   ├── Toast.swift         Toasts ("long command finished", "an agent needs you")
+│   ├── Toast.swift         Notification cards ("long command finished", "an agent needs you")
 │   ├── Agents.swift        AI agents: spotting them, hooks, the AI mode list, peek
 │   ├── Remote.swift        Spotting ssh / mosh / telnet / et sessions and where they connect
 │   ├── Config.swift        Config file (conf format)

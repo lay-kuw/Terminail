@@ -105,7 +105,9 @@ final class Config {
             guard let eq = line.firstIndex(of: "=") else { continue }
             let key = line[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
             var val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
-            if val.count >= 2, val.hasPrefix("\""), val.hasSuffix("\"") { val = String(val.dropFirst().dropLast()) }
+            // "…" で囲んだ値は、そのまま文字として使う（command = "true" や "123" を真偽や数にしない）
+            let quoted = val.count >= 2 && val.hasPrefix("\"") && val.hasSuffix("\"")
+            if quoted { val = String(val.dropFirst().dropLast()) }
 
             switch key {
             case "font-family":
@@ -124,10 +126,10 @@ final class Config {
             case "tab-icon-list":   // tab-icon-list = ★, ☆, ♠
                 out["tabs.icon_list"] = val.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             case "summon-random":
-                out["summon.random_pool"] = val.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                out["summon.random_pool"] = val.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             default:
                 if let k = keys[key] {
-                    out[k] = value(val)
+                    out[k] = quoted ? val : value(val)
                 } else if let name = colorKey(key) {   // red = #... のような書き方も受け付ける
                     out[name] = val
                 }
@@ -237,13 +239,13 @@ final class Config {
     # agent-icon-antigravity = ~/Pictures/antigravity.png
 
     # Tell you when a long command finishes (only for tabs and windows you aren't looking at)
-    # toast (small, top right) / system (macOS notification) / dock (Dock bounce) / tab (glowing tab icon) / off
+    # toast (card at the top right) / system (macOS notification) / dock (Dock bounce) / tab (glowing tab icon) / off
     # Combine as many as you like (e.g. notify = toast, tab)
     notify = toast, dock, tab
     # How many seconds counts as "long"
     notify-after = 10
-    # Tell you when an AI agent is waiting for your OK, with Approve / Deny buttons
-    # toast (small, top right) / system (macOS notification) / off. Combine them if you like
+    # Tell you when an AI agent is waiting for your OK
+    # toast (card at the top right) / system (macOS notification) / off. Combine them if you like
     notify-approval = toast
 
     # The cursor gently breathes when you leave it alone: breathe / off

@@ -36,7 +36,7 @@ final class TerminalView: NSView, NSTextInputClient {
     var isActivePane = true {
         didSet {
             guard isActivePane != oldValue else { return }
-            if !isActivePane { stopBreath() }
+            if isActivePane { armIdle() } else { stopBreath() }
             needsDisplay = true
         }
     }
@@ -111,7 +111,7 @@ final class TerminalView: NSView, NSTextInputClient {
     private var glideFrom: CGRect = .zero
     private var glideTo: CGRect = .zero
     private var glideStart: CFTimeInterval = 0
-    private var glideTimer: Timer?
+    private var glideTicker: Ticker?
     private var lastCursor = (col: -1, row: -1)
     private static let glideHead = 0.09      // 先頭が着くまで
     private static let glideTail = 0.15      // しっぽが追いつくまで
@@ -121,6 +121,7 @@ final class TerminalView: NSView, NSTextInputClient {
         didSet {
             guard viewOffset != oldValue else { return }
             if !settingSmooth { syncSmooth(from: oldValue) }
+            if viewOffset == 0 { armIdle() } else { stopBreath() }    // さかのぼっているあいだ、カーソルは見えない
             onViewOffsetChanged?()
         }
     }
@@ -184,7 +185,10 @@ final class TerminalView: NSView, NSTextInputClient {
 
     /// 目標の位置まで、なめらかに移動する
     private func glide(to target: CGFloat, tau t: CGFloat) {
-        offTarget = max(0, min(CGFloat(term.scrollback.count), target))
+        let to = max(0, min(CGFloat(term.scrollback.count), target))
+        // もう端にいて動かない（いちばん下でさらに下へ、など）なら、なにも動かさない
+        if to == offTarget && to == offF && smoothTimer == nil && displayLinkRef == nil { return }
+        offTarget = to
         tau = t
         startSmooth()
         onUserScroll?()
@@ -250,6 +254,7 @@ final class TerminalView: NSView, NSTextInputClient {
     /// シェルに Ctrl+L を送って、プロンプトだけ描き直してもらう
     func clearScrollback() {
         guard !term.isAlt else { return }   // vim などの中では何もしない
+        noteActivity()
         clearSearch()
         term.clearScreenAndHistory()        // 画面もアプリ側で確実に消す
         viewOffset = 0
@@ -268,6 +273,7 @@ final class TerminalView: NSView, NSTextInputClient {
         needsDisplay = true
     }
     private var marked = NSAttributedString()
+    private var markedSel = NSRange(location: 0, length: 0)    // 変換中の文字のうち、いま選んでいる文節
     private var selA: (Int, Int)?
     private var selB: (Int, Int)?
     /// Option を押しながらドラッグした矩形選択（行をまたいでも、同じ列の範囲だけを選ぶ）
@@ -302,7 +308,12 @@ final class TerminalView: NSView, NSTextInputClient {
 
     /// タブの色（tab-colors が cursor / edge のとき）。nil ならテーマのカーソル色
     var tabColor: NSColor? {
-        didSet { cursorColor = tabColor?.cgColor ?? themeCursor; needsDisplay = true }
+        didSet {
+            guard tabColor != oldValue else { return }
+            cursorColor = tabColor?.cgColor ?? themeCursor
+            restartBreath()
+            needsDisplay = true
+        }
     }
     private var themeCursor = CGColor(gray: 0.8, alpha: 1)
 
@@ -313,39 +324,89 @@ final class TerminalView: NSView, NSTextInputClient {
     private var idleCheck: Timer?
     private var breathTimer: Timer?
     private var breathStart: CFTimeInterval = 0
-    private var breathing: Bool { breathTimer != nil }
+    private var breathView: BreathView?        // GPU で呼吸させているカーソル（このビューの下に敷く）
+    private var breathing: Bool { breathTimer != nil || breathView != nil }
 
     /// キー入力・出力・クリックがあったら呼ぶ
     private func noteActivity() {
         lastActivity = CACurrentMediaTime()
         if breathing { stopBreath() }
+        armIdle()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         setupIdle()
-        if window == nil { stopSmooth() }
+        if window == nil {
+            // 裏のタブになった：くらべる用の行と、組んだ文字を手放す
+            stopSmooth()
+            shown = []
+            textCache = [:]
+        } else {
+            needsDisplay = true      // 裏にいるあいだの出力は、ここでまとめて描く
+        }
     }
 
-    /// 放置チェックのタイマーは、前に出ているタブで、演出がオンのときだけ動かす
+    /// ウィンドウが前に来た・後ろに回った
+    func keyChanged(_ key: Bool) {
+        needsDisplay = true
+        if key { armIdle() } else { stopBreath() }
+    }
+
     private func setupIdle() {
         idleCheck?.invalidate()
         idleCheck = nil
         stopBreath()
-        guard window != nil, idleEffect else { return }
         lastActivity = CACurrentMediaTime()
-        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.checkIdle() }
+        armIdle()
+    }
+
+    /// 放置されたかを、そのころに一度だけ確かめる（呼吸が始まりうるときだけ。くり返しのタイマーは動かさない）
+    private func armIdle() {
+        guard idleCheck == nil, !breathing, idleEffect, isActivePane, let w = window, w.isKeyWindow else { return }
+        let left = idleAfter - (CACurrentMediaTime() - lastActivity)
+        let t = Timer(timeInterval: max(0.2, left), repeats: false) { [weak self] _ in
+            self?.idleCheck = nil
+            self?.checkIdle()
+        }
+        t.tolerance = 0.1
         RunLoop.main.add(t, forMode: .common)
         idleCheck = t
     }
 
     private func checkIdle() {
-        guard idleEffect, !breathing, isActivePane, let w = window, w.isVisible, w.isKeyWindow,
-              CACurrentMediaTime() - lastActivity >= idleAfter else { return }
+        guard idleEffect, !breathing, isActivePane, let w = window, w.isVisible, w.isKeyWindow else { return }
+        guard CACurrentMediaTime() - lastActivity >= idleAfter else { armIdle(); return }
+        guard term.cursorVisible, viewOffset == 0, marked.length == 0 else { return }    // カーソルが見えていない
         breathStart = CACurrentMediaTime()
+        if let sv = superview, plainAroundCursor {
+            let wide = term.line(term.scrollback.count + term.cy).map { term.cx < $0.count && $0[term.cx].attr & A.wide != 0 } ?? false
+            let v = BreathView(frame: frame, cursor: cursorShape(cellRect(term.cx, term.cy, w: wide ? 2 : 1)), color: cursorColor)
+            sv.addSubview(v, positioned: .below, relativeTo: self)
+            breathView = v
+            setNeedsDisplay(cellRect(term.cx, term.cy, w: 2).insetBy(dx: -18, dy: -18))
+            return
+        }
         let t = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in self?.breathTick() }
         RunLoop.main.add(t, forMode: .common)
         breathTimer = t
+    }
+
+    /// カーソルのまわりに、背景の色・選択・検索の印がないか。あれば下に敷いた光が隠れるので、これまでどおりビューの中で描く
+    private var plainAroundCursor: Bool {
+        guard selA == nil, matches.isEmpty else { return false }
+        for r in max(0, term.cy - 2)...min(term.rows - 1, term.cy + 2) {
+            guard let l = term.line(term.scrollback.count + r) else { continue }
+            for c in max(0, term.cx - 3)...(term.cx + 4) where c < l.count && eff(l[c]).bg != 0 { return false }
+        }
+        return true
+    }
+
+    /// 色や検索の印が変わった：呼吸していたら、新しい見た目でやり直す
+    private func restartBreath() {
+        guard breathing else { return }
+        stopBreath()
+        armIdle()
     }
 
     private func breathTick() {
@@ -354,9 +415,11 @@ final class TerminalView: NSView, NSTextInputClient {
     }
 
     private func stopBreath() {
-        guard let t = breathTimer else { return }
-        t.invalidate()
+        guard breathing else { return }
+        breathTimer?.invalidate()
         breathTimer = nil
+        breathView?.removeFromSuperview()
+        breathView = nil
         setNeedsDisplay(cellRect(term.cx, term.cy, w: 2).insetBy(dx: -18, dy: -18))
     }
 
@@ -401,13 +464,14 @@ final class TerminalView: NSView, NSTextInputClient {
             self.refreshSearch()
             if self.term.isAlt { self.viewOffset = 0 }
             self.viewOffset = min(self.viewOffset, self.term.scrollback.count)
+            if self.selA != nil { self.needsDisplay = true }
             self.selA = nil
             self.selB = nil
         }
         pty.onData = { [weak self] data in
             self?.noteActivity()
             self?.term.feed(data)
-            self?.invalidateChanged()
+            self?.outputArrived()
             self?.scheduleSearchRefresh()
         }
         pty.onExit = { [weak self] in self?.stopLog(); self?.onShellExit?() }
@@ -438,9 +502,15 @@ final class TerminalView: NSView, NSTextInputClient {
         if let f = lookup() { return f }
         // ~/Library/Fonts に置いただけで、macOS にまだ登録されていないフォントもある（Nerd Font を入れた直後など）。
         // そのときはフォントのファイルを探して、このアプリの中だけで使えるようにする
-        guard registerFontFile(named: name) else { return nil }
+        // 見つからなかった名前は覚えておく（タブを開くたびに、全部のフォントのファイルを調べないように）
+        guard !missingFonts.contains(name) else { return nil }
+        guard registerFontFile(named: name) else { missingFonts.insert(name); return nil }
         return lookup()
     }
+
+    private static var missingFonts = Set<String>()
+    /// 設定を読み直したら、見つからなかったフォントももう一度探す
+    static func forgetMissingFonts() { missingFonts = [] }
 
     private static var registeredFonts = Set<String>()
 
@@ -473,6 +543,8 @@ final class TerminalView: NSView, NSTextInputClient {
 
     func apply(_ c: Config) {
         config = c
+        textCache = [:]
+        defer { restartBreath() }
         let size = max(6, min(72, CGFloat(c.double("font.size")) + fontDelta))
         let fam = c.string("font.family")
         font = Self.findFont(fam, size: size) ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
@@ -576,6 +648,7 @@ final class TerminalView: NSView, NSTextInputClient {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
+        restartBreath()
         updateGrid()
     }
 
@@ -606,6 +679,7 @@ final class TerminalView: NSView, NSTextInputClient {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: w)
             return
         }
+        restartBreath()
         term.resize(cols: c, rows: r)
         pty.resize(cols: c, rows: r)
         needsDisplay = true
@@ -667,7 +741,29 @@ final class TerminalView: NSView, NSTextInputClient {
 
     /// 前回くらべた時点の、画面に出ている各行とカーソル
     private var shown: [[Cell]] = []
-    private var shownCursor: (Int, Int, Bool) = (-1, -1, false)
+    private var shownCursor: (Int, Int, Bool, Int) = (-1, -1, false, 0)
+    private var shownTop = 0
+    private var lastCompare: CFTimeInterval = 0
+    private var compareScheduled = false
+    private static let compareGap = 0.008
+
+    /// 出力が来た。最初の分はすぐに、続けて来る分は1コマぶんほどまとめて、変わった行を調べる。裏のタブでは調べない
+    private func outputArrived() {
+        guard window != nil, !compareScheduled else { return }
+        let wait = Self.compareGap - (CACurrentMediaTime() - lastCompare)
+        if wait <= 0 { compareNow(); return }
+        compareScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            self?.compareScheduled = false
+            self?.compareNow()
+        }
+    }
+
+    private func compareNow() {
+        guard window != nil else { return }
+        invalidateChanged()
+        lastCompare = CACurrentMediaTime()
+    }
 
     /// 出力が来たら、前回と中身が変わった行（とカーソルのあった行）だけ描き直しを頼む。
     /// 1行だけ変わったときに画面全体を描き直さずにすむ
@@ -678,6 +774,11 @@ final class TerminalView: NSView, NSTextInputClient {
             needsDisplay = true
         }
         let top = term.scrollback.count - viewOffset
+        // 選択や検索の印は行といっしょに動くので、流れたら全体を描き直す（中身が同じ行に、印が残らないように）
+        if top + trimmedTotal != shownTop {
+            shownTop = top + trimmedTotal
+            if selA != nil || !matches.isEmpty { needsDisplay = true }
+        }
         for r in 0..<rows {
             let l = term.line(top + r) ?? []
             if l != shown[r] {
@@ -685,7 +786,7 @@ final class TerminalView: NSView, NSTextInputClient {
                 invalidateRow(r)
             }
         }
-        let cur = (term.cx, term.cy, viewOffset == 0 && term.cursorVisible)
+        let cur = (term.cx, term.cy, viewOffset == 0 && term.cursorVisible, term.cursorShape)
         if cur != shownCursor {
             if shownCursor.1 >= 0 && shownCursor.1 < rows { invalidateRow(shownCursor.1) }
             if cur.1 < rows { invalidateRow(cur.1) }
@@ -707,7 +808,7 @@ final class TerminalView: NSView, NSTextInputClient {
         let sel = orderedSel()
         let focused = (window?.isKeyWindow ?? false) && isActivePane
         let showCursor = viewOffset == 0 && term.cursorVisible && marked.length == 0
-        let gliding = showCursor && updateGlide() && focused
+        let gliding = showCursor && updateGlide(animate: focused)
         if gliding { drawGlide(ctx) }
         // スムーズスクロールで行の途中にいるときは、全体を shiftUp だけ上にずらし、下に1行多く描く（はみ出しは切る）
         let shift = shiftUp
@@ -828,6 +929,7 @@ final class TerminalView: NSView, NSTextInputClient {
 
     /// 履歴と画面から探す。文字の比較は数値のまま行う（文字列を作らないので速い）
     private func findMatches(_ query: String) {
+        restartBreath()
         matches = []
         matchByRow = [:]
         currentMatch = -1
@@ -897,6 +999,7 @@ final class TerminalView: NSView, NSTextInputClient {
         searchRefreshWork?.cancel()
         searchRefreshWork = nil
         searchQuery = ""
+        restartBreath()
         matches = []
         matchByRow = [:]
         currentMatch = -1
@@ -966,22 +1069,24 @@ final class TerminalView: NSView, NSTextInputClient {
 
     // MARK: カーソルのシュン
 
-    /// カーソルが動いていたらアニメを始める。アニメ中なら true
-    private func updateGlide() -> Bool {
+    /// カーソルが動いていたらアニメを始める。アニメ中なら true。
+    /// animate が false（操作していない画面・後ろのウィンドウ）なら、場所だけ覚えて動かさない
+    private func updateGlide(animate: Bool) -> Bool {
         let now = CACurrentMediaTime()
         let target = cellRect(term.cx, term.cy)
         if term.cx != lastCursor.col || term.cy != lastCursor.row {
             let first = lastCursor.col < 0
             lastCursor = (term.cx, term.cy)
-            if glide && !first {
+            if glide && !first && animate {
                 glideFrom = isGliding(now) ? glideHeadRect(now) : glideTo
                 glideStart = now
+                glideInk = glideInk.union(glideFrom).union(target)
                 startGlideTimer()
             }
             glideTo = target
         }
         glideTo = target
-        return glide && isGliding(now)
+        return glide && animate && isGliding(now)
     }
 
     private func isGliding(_ now: CFTimeInterval) -> Bool { now - glideStart < Self.glideTail }
@@ -994,11 +1099,18 @@ final class TerminalView: NSView, NSTextInputClient {
         lerpRect(glideFrom, glideTo, CGFloat(easeOut(clamp01((now - glideStart) / Self.glideHead))))
     }
 
+    /// しっぽの進み具合（0〜1）
+    private func glideTailK(_ now: CFTimeInterval) -> Double {
+        easeOut(clamp01((now - glideStart - 0.025) / (Self.glideTail - 0.025)))
+    }
+
+    /// 残像が残っているかもしれない範囲
+    private var glideInk = CGRect.null
+
     private func drawGlide(_ ctx: CGContext) {
         let now = CACurrentMediaTime()
-        let e = now - glideStart
         let head = cursorShape(glideHeadRect(now))
-        let tailK = easeOut(clamp01((e - 0.025) / (Self.glideTail - 0.025)))
+        let tailK = glideTailK(now)
         let tail = cursorShape(lerpRect(glideFrom, glideTo, CGFloat(tailK)))
         // 先頭としっぽの四角をつなぐ形（凸包）を、うすいカーソル色で塗る
         let pts = [head, tail].flatMap { [CGPoint(x: $0.minX, y: $0.minY), CGPoint(x: $0.maxX, y: $0.minY),
@@ -1030,25 +1142,56 @@ final class TerminalView: NSView, NSTextInputClient {
         return Array(lower.dropLast() + upper.dropLast())
     }
 
-    /// アニメのあいだだけ画面を描き直す
+    /// アニメのあいだだけ、残像の通る範囲を描き直す
     private func startGlideTimer() {
-        guard glideTimer == nil else { return }
-        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            self.needsDisplay = true
-            if !self.isGliding(CACurrentMediaTime()) {
-                timer.invalidate()
-                self.glideTimer = nil
+        guard glideTicker == nil else { return }
+        glideTicker = Ticker.start(screen: window?.screen) { [weak self] in
+            guard let self else { return false }
+            let now = CACurrentMediaTime()
+            // これから残像が通るのは、いまのしっぽから行き先まで。前のコマの残像もいっしょに消す
+            let ahead = self.lerpRect(self.glideFrom, self.glideTo, CGFloat(self.glideTailK(now))).union(self.glideTo)
+            self.setNeedsDisplay(self.glideInk.union(ahead).insetBy(dx: -self.cellW - 2, dy: -2))   // 全角のカーソルのぶん広めに
+            self.glideInk = ahead
+            if !self.isGliding(now) {
+                self.glideTicker = nil
+                self.glideInk = .null
+                return false
             }
+            return true
         }
-        RunLoop.main.add(t, forMode: .common)
-        glideTimer = t
     }
 
     /// 消える文字（カーソルの1つ左のマス）の画面座標
     private func deletedCharScreenRect() -> NSRect {
         guard let win = window else { return .zero }
         return win.convertToScreen(convert(cellRect(max(0, term.cx - 1), term.cy), to: nil))
+    }
+
+    // 組んだ文字は覚えておいて、描き直すときに使い回す（色は描くときに決める）
+    private struct TextKey: Hashable { let text: String; let style: UInt8 }
+    private struct TextLine { let line: CTLine; let width: CGFloat; let font: NSFont; let emoji: String? }
+    private var textCache: [TextKey: TextLine] = [:]
+    private static let colorFromContext = NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String)
+
+    private func textLine(_ s: String, _ at: UInt8) -> TextLine {
+        let key = TextKey(text: s, style: at & (A.bold | A.italic))
+        if let t = textCache[key] { return t }
+        let f: NSFont
+        switch (at & A.bold != 0, at & A.italic != 0) {
+        case (true, true): f = boldItalicFont
+        case (true, false): f = boldFont
+        case (false, true): f = italicFont
+        default: f = font
+        }
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: s, attributes: [.font: f, Self.colorFromContext: true]))
+        let color = (CTLineGetGlyphRuns(line) as? [CTRun] ?? []).contains { r in
+            let a = CTRunGetAttributes(r) as NSDictionary
+            return (a[kCTFontAttributeName] as? NSFont).map { CTFontGetSymbolicTraits($0).contains(.traitColorGlyphs) } ?? false
+        }
+        let t = TextLine(line: line, width: CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)), font: f, emoji: color ? s : nil)
+        if textCache.count >= 2048 { textCache.removeAll(keepingCapacity: true) }
+        textCache[key] = t
+        return t
     }
 
     private func drawRow(_ ctx: CGContext, _ line: [Cell], y: CGFloat, absRow: Int,
@@ -1100,7 +1243,9 @@ final class TerminalView: NSView, NSTextInputClient {
         if let cc = cursorCol, cc < n {
             let w: CGFloat = line[cc].attr & A.wide != 0 ? 2 : 1
             let r = cursorShape(CGRect(x: gx + CGFloat(cc) * cellW, y: y, width: cellW * w, height: cellH))
-            if focused && breathing {
+            if focused && breathView != nil {
+                // 呼吸するカーソルは、下に敷いたレイヤーが描いている
+            } else if focused && breathing {
                 let b = breathLevel
                 ctx.saveGState()
                 ctx.setShadow(offset: .zero, blur: 14 * b, color: cursorColor.copy(alpha: 0.9 * b))
@@ -1129,22 +1274,19 @@ final class TerminalView: NSView, NSTextInputClient {
         var runEnd = 0
         let by = y + baseline
 
-        func attrs(_ fgCode: UInt32, _ at: UInt8) -> [NSAttributedString.Key: Any] {
-            let f: NSFont
-            switch (at & A.bold != 0, at & A.italic != 0) {
-            case (true, true): f = boldItalicFont
-            case (true, false): f = boldFont
-            case (false, true): f = italicFont
-            default: f = font
-            }
+        func drawText(_ t: TextLine, _ x: CGFloat, _ fgCode: UInt32, _ at: UInt8) {
             var col = color(fgCode, bold: at & A.bold != 0)
             if at & A.dim != 0 { col = col.copy(alpha: 0.55) ?? col }
-            return [.font: f, .foregroundColor: NSColor(cgColor: col) ?? NSColor.white]
-        }
-        // オプションなしの draw(with:) は rect の原点がベースラインになる（反転ビューでもOK）
-        func drawText(_ s: String, _ x: CGFloat, _ a: [NSAttributedString.Key: Any]) {
-            NSAttributedString(string: s, attributes: a)
-                .draw(with: NSRect(x: x, y: by, width: 100_000, height: cellH), options: [], context: nil)
+            if let emoji = t.emoji {
+                // 絵文字は Core Text だと位置がわずかにずれるので、AppKit で描く（オプションなしの draw(with:) は rect の原点がベースライン）
+                NSAttributedString(string: emoji, attributes: [.font: t.font, .foregroundColor: NSColor(cgColor: col) ?? NSColor.white])
+                    .draw(with: NSRect(x: x, y: by, width: 100_000, height: cellH), options: [], context: nil)
+                return
+            }
+            ctx.setFillColor(col)
+            ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)    // 上下が反転したビューの中なので、文字を正しい向きに
+            ctx.textPosition = CGPoint(x: x, y: by)
+            CTLineDraw(t.line, ctx)
         }
         func decorate(_ c0: Int, _ c1: Int, _ fgCode: UInt32, _ at: UInt8) {
             guard at & (A.underline | A.strike) != 0 else { return }
@@ -1156,7 +1298,7 @@ final class TerminalView: NSView, NSTextInputClient {
         }
         func flush() {
             if run.isEmpty { return }
-            drawText(run, gx + CGFloat(runStart) * cellW, attrs(runFg, runAttr))
+            drawText(textLine(run, runAttr), gx + CGFloat(runStart) * cellW, runFg, runAttr)
             decorate(runStart, runEnd, runFg, runAttr)
             run = ""
         }
@@ -1186,11 +1328,9 @@ final class TerminalView: NSView, NSTextInputClient {
             } else {
                 flush()
                 let wide = cell.attr & A.wide != 0
-                let a = attrs(f, at)
-                let s = String(Character(scalar))
-                let w = (s as NSString).size(withAttributes: a).width
+                let t = textLine(String(Character(scalar)), at)
                 let cw = cellW * (wide ? 2 : 1)
-                drawText(s, gx + CGFloat(col) * cellW + max(0, (cw - w) / 2), a)
+                drawText(t, gx + CGFloat(col) * cellW + max(0, (cw - t.width) / 2), f, at)
                 decorate(col, col + (wide ? 2 : 1), f, at)
             }
         }
@@ -1249,8 +1389,18 @@ final class TerminalView: NSView, NSTextInputClient {
         ctx.fill(r)
         NSAttributedString(string: s, attributes: [.font: font, .foregroundColor: NSColor(cgColor: fg) ?? NSColor.white])
             .draw(with: NSRect(x: r.minX, y: r.minY + baseline, width: 100_000, height: cellH), options: [], context: nil)
-        ctx.setFillColor(cursorColor)
-        ctx.fill(CGRect(x: r.minX, y: r.minY + baseline + 2, width: r.width, height: 1.5))
+        // 下線は全体に細く、いま選んでいる文節だけ太く
+        ctx.setFillColor(cursorColor.copy(alpha: 0.6) ?? cursorColor)
+        ctx.fill(CGRect(x: r.minX, y: r.minY + baseline + 2, width: r.width, height: 1))
+        if markedSel.length > 0 && markedSel.length < marked.length {
+            let (x0, sw) = markedSpan(markedSel)
+            let sr = cellRect(term.cx + x0, term.cy, w: max(1, sw))
+            ctx.setFillColor(cursorColor)
+            ctx.fill(CGRect(x: sr.minX + 1, y: r.minY + baseline + 1.5, width: max(1, sr.width - 2), height: 2.5))
+        } else {
+            ctx.setFillColor(cursorColor)
+            ctx.fill(CGRect(x: r.minX, y: r.minY + baseline + 2, width: r.width, height: 1.5))
+        }
     }
 
     // MARK: - キー入力
@@ -1268,6 +1418,11 @@ final class TerminalView: NSView, NSTextInputClient {
         noteActivity()
         let m = e.modifierFlags
         if m.contains(.command) { return }
+        // パスワード入力中は日本語入力を使わない（変換中の文字が残っていたら捨てて、矢印キーなどもふつうに送る）
+        if pty.isPasswordMode && marked.length > 0 {
+            inputContext?.discardMarkedText()
+            unmarkText()
+        }
         if !hasMarkedText() {
             if let s = special(e) {
                 if e.keyCode == 36 || e.keyCode == 76 { onEnter?(cursorScreenRect()) }
@@ -1371,8 +1526,7 @@ final class TerminalView: NSView, NSTextInputClient {
 
     func insertText(_ string: Any, replacementRange: NSRange) {
         let s = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
-        marked = NSAttributedString()
-        needsDisplay = true
+        if marked.length > 0 { marked = NSAttributedString(); needsDisplay = true }
         if s.isEmpty { return }
         onType?(cursorScreenRect())
         send(s)
@@ -1395,18 +1549,37 @@ final class TerminalView: NSView, NSTextInputClient {
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         if let a = string as? NSAttributedString { marked = a }
         else if let s = string as? String { marked = NSAttributedString(string: s) }
+        let loc = min(max(0, selectedRange.location), marked.length)
+        markedSel = NSRange(location: loc, length: max(0, min(selectedRange.length, marked.length - loc)))
         needsDisplay = true
     }
 
-    func unmarkText() { marked = NSAttributedString(); needsDisplay = true }
-    func selectedRange() -> NSRange { NSRange(location: marked.length, length: 0) }
+    func unmarkText() { marked = NSAttributedString(); markedSel = NSRange(location: 0, length: 0); needsDisplay = true }
+    func selectedRange() -> NSRange { marked.length > 0 ? markedSel : NSRange(location: 0, length: 0) }
     func markedRange() -> NSRange {
         marked.length > 0 ? NSRange(location: 0, length: marked.length) : NSRange(location: NSNotFound, length: 0)
     }
     func hasMarkedText() -> Bool { marked.length > 0 }
     func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? { nil }
     func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
-    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect { cursorScreenRect() }
+    /// 変換候補の窓の場所：変換中の文字のうち、その文節の下に出す
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        guard marked.length > 0, let win = window else { return cursorScreenRect() }
+        let loc = min(max(0, range.location == NSNotFound ? 0 : range.location), marked.length)
+        let len = min(max(0, range.length), marked.length - loc)
+        actualRange?.pointee = NSRange(location: loc, length: len)
+        let (x0, w) = markedSpan(NSRange(location: loc, length: len))
+        let r = cellRect(term.cx + x0, term.cy, w: max(1, w))
+        return win.convertToScreen(convert(r, to: nil))
+    }
+
+    /// 変換中の文字の range が、カーソルから何マス目に始まって何マスぶんか
+    private func markedSpan(_ range: NSRange) -> (Int, Int) {
+        let ns = marked.string as NSString
+        func cells(_ s: String) -> Int { s.unicodeScalars.reduce(0) { $0 + Terminal.width($1.value) } }
+        let head = cells(ns.substring(to: range.location))
+        return (head, cells(ns.substring(with: range)))
+    }
     func characterIndex(for point: NSPoint) -> Int { NSNotFound }
 
     // MARK: - マウス（選択・ドラッグ）
@@ -1416,7 +1589,7 @@ final class TerminalView: NSView, NSTextInputClient {
     }
 
     private func cellAt(point p: NSPoint) -> (Int, Int) {
-        let r = max(0, min(term.rows, Int((p.y - gy + shiftUp) / cellH)))
+        let r = max(0, min(term.rows - 1, Int((p.y - gy + shiftUp) / cellH)))
         let c = max(0, min(term.cols - 1, Int((p.x - gx) / cellW)))
         return (term.scrollback.count - viewOffset + r, c)
     }
@@ -1456,7 +1629,8 @@ final class TerminalView: NSView, NSTextInputClient {
     // ・ドラッグしたまま上下の端からはみ出したら、はみ出したぶんだけ自動でスクロールする
 
     private var dragPoint: NSPoint?          // 選択のドラッグ中、マウスがいまいる場所（押していなければ nil）
-    private var dragScrollTimer: Timer?
+    private var dragScrollTicker: Ticker?
+    private var dragClock = FrameClock()
     private var dragScrollAccum: CGFloat = 0
 
     /// スクロールして画面が動いたら、選択の終わりをマウスの下のマスに合わせ直す
@@ -1476,15 +1650,18 @@ final class TerminalView: NSView, NSTextInputClient {
 
     private func updateDragScroll() {
         guard let p = dragPoint, selA != nil, !term.isAlt, dragOvershoot(p) != 0 else { stopDragScroll(); return }
-        guard dragScrollTimer == nil else { return }
-        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in self?.dragScrollTick() }
-        RunLoop.main.add(t, forMode: .common)
-        dragScrollTimer = t
+        guard dragScrollTicker == nil else { return }
+        dragClock.reset()
+        dragScrollTicker = Ticker.start(screen: window?.screen) { [weak self] in
+            guard let self else { return false }
+            self.dragScrollTick()
+            return self.dragScrollTicker != nil
+        }
     }
 
     private func stopDragScroll() {
-        dragScrollTimer?.invalidate()
-        dragScrollTimer = nil
+        dragScrollTicker?.stop()
+        dragScrollTicker = nil
         dragScrollAccum = 0
     }
 
@@ -1494,7 +1671,7 @@ final class TerminalView: NSView, NSTextInputClient {
         guard over != 0 else { stopDragScroll(); return }
         // 大きくはみ出すほど速く（1秒あたり 6〜120 行）
         let speed: CGFloat = max(6, min(120, Swift.abs(over) / cellH * 12))
-        let step: CGFloat = (over > 0 ? speed : -speed) / 60
+        let step: CGFloat = (over > 0 ? speed : -speed) / 60 * dragClock.frames()   // 画面のコマの速さによらず同じ速さ
         if smoothScroll {
             stopSmooth()
             setSmooth(offF + step)     // この中で選択も合わせ直す
@@ -1719,4 +1896,40 @@ final class TerminalView: NSView, NSTextInputClient {
         s = s.replacingOccurrences(of: "\u{1b}[201~", with: "").replacingOccurrences(of: "\u{1b}[200~", with: "")
         send(term.bracketedPaste ? "\u{1b}[200~" + s + "\u{1b}[201~" : s)
     }
+}
+
+/// 呼吸するカーソル。ターミナルの文字の下に敷いて、動きは GPU に任せる（アプリは何も描き直さない）
+private final class BreathView: NSView {
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init(frame: NSRect, cursor r: CGRect, color: CGColor) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        let path = CGPath(rect: r, transform: nil)
+        let glow = CALayer(), fill = CAShapeLayer()
+        glow.shadowPath = path
+        glow.shadowColor = color
+        glow.shadowOffset = .zero
+        fill.path = path
+        fill.fillColor = color
+
+        // 明るさ 0.3〜1（最初は 1 から始めて、なめらかに暗くなっていく）
+        let levels = (0...32).map { 0.3 + 0.7 * (0.5 + 0.5 * cos(Double($0) / 32 * 2 * .pi)) }
+        func run(_ l: CALayer, _ key: String, _ value: (Double) -> Double) {
+            let a = CAKeyframeAnimation(keyPath: key)
+            a.values = levels.map(value)
+            a.duration = 2 * .pi / 1.7
+            a.repeatCount = .infinity
+            a.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)   // ずっと動くので控えめに
+            l.add(a, forKey: key)
+        }
+        run(fill, "opacity") { $0 }
+        run(glow, "shadowOpacity") { 0.9 * $0 * $0 }
+        run(glow, "shadowRadius") { 7 * $0 }
+        layer?.addSublayer(glow)
+        layer?.addSublayer(fill)
+    }
+    required init?(coder: NSCoder) { fatalError("not supported") }
 }

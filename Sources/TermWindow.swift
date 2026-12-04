@@ -16,6 +16,7 @@ final class Pane {
     var agent: AgentState?            // AI が動いていれば、その様子
     var remote: RemoteSession?        // ssh などでほかのマシンにつないでいれば、その先
     var checkedGroup: pid_t = 0       // リモートの接続かを調べた前面のプロセス（同じプロセスなら調べ直さない）
+    var probe: (group: pid_t, name: String, since: CFTimeInterval) = (0, "", 0)   // AI かを調べている前面のプロセス
     init(view: TerminalView) { self.view = view }
 }
 
@@ -25,6 +26,9 @@ final class Tab {
     private(set) var panes: [Pane] = []
     var focus = 0          // いま操作している画面の番号
     var slot: Int          // アイコンの番号（開いた順。閉じたら空いた番号をまた使う。1つに戻ったら 0 に）
+    var chosen: Int?       // アイコンをダブルクリックして選んだ番号（選んでいなければ slot のまま）
+    /// アイコンと色に使う番号
+    var mark: Int { chosen ?? slot }
     var name = ""
     var alert = false                 // 裏で長いコマンドが終わった（タブのアイコンが光る）
     var isSplit: Bool { panes.count > 1 }
@@ -172,6 +176,7 @@ final class TermWindow: NSObject, NSWindowDelegate {
     var onCommandFinished: ((TermWindow, Tab, String, Double) -> Void)?   // 長いコマンドが終わった
     var onTransition: ((TermWindow, PaneTransition) -> Void)?             // 画面・タブの開け閉めの演出
     var onAgentStatus: ((TermWindow, Tab, Pane, AgentStatus) -> Void)?    // AI の様子が変わった（承認待ち・完了など）
+    var onPanesGone: (([String]) -> Void)?       // 画面が閉じた（その画面の知らせを片づける。画面の目印を渡す）
 
     // MARK: AI モード（⌘\）
     /// AI モード：タブが左に縦に並び、それぞれの AI の様子が見える
@@ -201,7 +206,7 @@ final class TermWindow: NSObject, NSWindowDelegate {
     /// ✦ 白 ☾ 紫 ♪ 水色 ♡ 赤 ✿ ピンク ☘ 緑 ❄ 青（テーマの色から）
     func tabColor(_ t: Tab) -> NSColor {
         let p = colors.palette
-        switch t.slot % 7 {
+        switch t.mark % 7 {
         case 0: return p[15]                    // 白
         case 1: return p[5]                     // 紫
         case 2: return p[6]                     // 水色
@@ -251,6 +256,7 @@ final class TermWindow: NSObject, NSWindowDelegate {
         tabBar.autoresizingMask = [.width, .minYMargin]
         tabBar.isHidden = true
         tabBar.onSelect = { [weak self] i in self?.switchTab(i) }
+        tabBar.onIcon = { [weak self] i in self?.nextIcon(i) }
         box.addSubview(effect)
         box.addSubview(tint)
         box.addSubview(tabBar)
@@ -258,10 +264,7 @@ final class TermWindow: NSObject, NSWindowDelegate {
         sidebar.topInset = 30
         sidebar.autoresizingMask = [.height]
         sidebar.frame = NSRect(x: 0, y: 0, width: Self.sidebarWidth, height: box.bounds.height)
-        sidebar.onAction = { [weak self] a, r in
-            guard let self else { return }
-            self.agentAction(a, r, in: self.sidebar)
-        }
+        sidebar.onAction = { [weak self] a in self?.agentAction(a) }
         box.addSubview(sidebar, positioned: .above, relativeTo: tint)
         // スクロール表示と一番下へ戻るボタンは、操作している画面の右端に合わせて置く（layoutPaneChrome）
         scrollGlow.frame = NSRect(x: box.bounds.width - 24, y: 0, width: 24, height: box.bounds.height)
@@ -285,6 +288,7 @@ final class TermWindow: NSObject, NSWindowDelegate {
         show(first)
         // 1秒ごとにタブ名の更新と、長いコマンドが終わったかの確認
         let tm = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.poll() }
+        tm.tolerance = 0.2
         RunLoop.main.add(tm, forMode: .common)
         nameTimer = tm
 
@@ -368,7 +372,6 @@ final class TermWindow: NSObject, NSWindowDelegate {
     /// ⌘T：いまのタブの右に新しいタブを開く
     func newTab() {
         let t = makeTab()
-        t.view.apply(config)
         tabs.insert(t, at: active + 1)
         select(active + 1)
         t.view.startShell()
@@ -379,8 +382,9 @@ final class TermWindow: NSObject, NSWindowDelegate {
         }
     }
 
-    func select(tab t: Tab) {
-        if let i = tabs.firstIndex(where: { $0 === t }) { switchTab(i) }
+    /// pane があれば、分割したうちのその画面にキー入力を移す
+    func select(tab t: Tab, pane: String? = nil) {
+        if let i = tabs.firstIndex(where: { $0 === t }) { switchTab(i, pane: t.panes.firstIndex { $0.view.paneID == pane }) }
     }
 
     /// 別のタブに移る（⌘[ ⌘]・タブバーのクリック・通知から）。移った先のタブが小さく弾んで、キラキラ
@@ -486,6 +490,7 @@ final class TermWindow: NSObject, NSWindowDelegate {
         if searchTarget === p.view { closeSearch(refocus: false) }
         if ti == active, animates, let snap = snapshot(p.view) { onTransition?(self, .poof(snap.image, snap.rect)) }
         t.remove(p)
+        onPanesGone?([p.view.paneID])
         if ti == active {
             scrollGlow.hide()
             show(t)
@@ -501,9 +506,11 @@ final class TermWindow: NSObject, NSWindowDelegate {
         if tabs.count == 1 {
             // 最後の画面：ウィンドウごと、カードになってキラキラと消えていく
             if animates, let snap = snapshot(t.container) { onTransition?(self, .poof(snap.image, snap.rect)) }
+            onPanesGone?(t.panes.map(\.view.paneID))
             window.close()
             return
         }
+        onPanesGone?(t.panes.map(\.view.paneID))
         let wasActive = i == active
         if wasActive { closeSearch(refocus: false) }
         if animates {   // 見ていたタブなら中身が消えていき、タブバーのタブがあった場所からキラキラ
@@ -511,8 +518,8 @@ final class TermWindow: NSObject, NSWindowDelegate {
             if let r = tabScreenRect(i) { onTransition?(self, .sparkle(r, count: 10)) }
         }
         tabs.remove(at: i)
-        t.container.removeFromSuperview()
         if i < active || active >= tabs.count { active = max(0, active - 1) }
+        t.container.removeFromSuperview()
         // 1つに戻ったら、開いたばかりのウィンドウと同じ状態に（✦・白、光っていたのも消す）
         if tabs.count == 1 {
             tabs[0].slot = 0
@@ -678,7 +685,12 @@ final class TermWindow: NSObject, NSWindowDelegate {
             return
         }
         if p.agent == nil {
-            guard let name = fg, let k = AgentKind.detect(name: name, args: p.view.pty.foregroundArgs) else { return }
+            guard let name = fg else { return }
+            // 引数を読むのは、前面のプロセスが替わってから少しのあいだだけ（起動してから名前を変える AI もあるので）
+            let pg = p.view.pty.foregroundGroup, now = CACurrentMediaTime()
+            if pg != p.probe.group || name != p.probe.name { p.probe = (pg, name, now) }
+            guard now - p.probe.since < 10,
+                  let k = AgentKind.detect(name: name, args: p.view.pty.foregroundArgs) else { return }
             p.agent = AgentState(kind: k)
             sparkle(t, count: 6)          // AI がやってきた
         }
@@ -686,20 +698,32 @@ final class TermWindow: NSObject, NSWindowDelegate {
         let before = a.status
         // hooks が届いている AI が一息ついているあいだ（Done・Your turn）は、画面を読まない（次の始まりは hooks で届く）
         if a.hookStatus && a.status != .thinking && a.status != .approval { return }
+        if a.holding {      // Codex が返事を待っている（画面にはまだ何も出ていないので、読まない）
+            if looking(at: t) { handBack(t, p) }
+            return
+        }
         let info = AgentScreen.scan(p.view.screenLines(p.view.term.rows))
         if a.hookStatus {
             // hooks が届いている AI は、様子を hooks で決める（画面の読み取りで上書きしない）。
             // 画面は「やっていること」の一言と、hooks が来ない終わり方（esc で止めた・拒否した）を見つけるのにだけ使う
             if info.busy && a.status == .thinking && !a.hookDoing && !info.activity.isEmpty { a.doing = info.activity }
             // 承認の hooks がない AI（Antigravity）のために、作業の途中で承認のたずねが出たときだけは画面から拾う
-            if info.approval && a.status == .thinking {
+            // （答えた直後は、消える前のたずねが画面に残っていることがあるので、少しだけ待つ）
+            if info.approval && a.status == .thinking && CACurrentMediaTime() - a.since > 0.5 {
                 if a.request.isEmpty { a.request = info.question }
+                a.asking = info.asking
                 a.set(.approval)
+            }
+            // 質問が消えて作業に戻った（hooks のない質問に、画面で答えたとき。Codex の質問など）
+            if a.status == .approval && !info.approval && info.busy && CACurrentMediaTime() - a.lastHook > 3 {
+                a.request = ""
+                a.set(.thinking)
             }
             let stuck = (a.status == .thinking && !info.busy) || (a.status == .approval && !info.approval && !info.busy)
             if stuck && CACurrentMediaTime() - a.lastHook > 3 {
                 a.quiet += 1
-                if a.quiet >= (a.status == .approval ? 30 : 20) {
+                // まだ続きがある（Antigravity のサブエージェントなど）と言われているあいだは、長めに待つ
+                if a.quiet >= (a.status == .approval ? 30 : (a.more ? 120 : 20)) {
                     a.request = ""
                     a.set(.waiting)
                 }
@@ -708,6 +732,7 @@ final class TermWindow: NSObject, NSWindowDelegate {
             }
         } else if info.approval {
             if a.request.isEmpty { a.request = info.question }
+            if a.status != .approval { a.asking = info.asking }
             a.quiet = 0
             a.set(.approval)
         } else if info.busy {
@@ -749,16 +774,72 @@ final class TermWindow: NSObject, NSWindowDelegate {
             p.agent = a
             sparkle(t, count: 6)
         }
+        a.onDetail = { [weak self, weak t, weak p, weak a] next in
+            // 承認待ちになったばかりなら、このあと出る知らせに間に合う。もう出ていれば出し直す
+            guard let self, let t, let p, let a, p.agent === a, a.status == .approval else { return }
+            if next {
+                self.renotify(t, p)
+            } else if CACurrentMediaTime() - a.since > 0.5 {
+                self.onAgentStatus?(self, t, p, a.status)
+            }
+            self.refreshAgents()
+        }
+        a.onAnswered = { [weak self, weak t, weak p, weak a] in
+            // 端末で答えた：ボタンのついた知らせをすぐに消す（まだ画面でたずねていれば、次の見回りで承認待ちに戻る）
+            guard let self, let t, let p, let a, p.agent === a, a.status == .approval else { return }
+            if a.kind == .codex {       // 待つのをやめた：このあと端末に承認画面が出るので、カードは「開く」だけにする
+                a.lastHook = CACurrentMediaTime()
+                self.onAgentStatus?(self, t, p, a.status)
+                return
+            }
+            a.request = ""
+            a.quiet = 0
+            a.set(.thinking)
+            self.statusChanged(t, p, a)
+            self.refreshAgents()
+        }
         let before = a.status
+        let shownBefore = a.shown, idBefore = a.requestID
         a.lastHook = CACurrentMediaTime()
         a.quiet = 0
-        applyHook(e, to: a)
-        if a.status != before { statusChanged(t, p, a) }
+        if e.event == "UserPromptSubmit" || (e.event == "PreInvocation" && a.status != .thinking && a.status != .approval) { a.more = false }
+        applyHook(e, to: a, p)
+        if a.status != before {
+            statusChanged(t, p, a)
+        } else if a.status == .approval && a.requestID != idBefore {
+            renotify(t, p)
+        } else if a.status == .approval && a.shown != shownBefore {
+            // 承認待ちのまま、中身が届いた：知らせを出し直す（同じカード・同じ通知を置きかえる）
+            onAgentStatus?(self, t, p, a.status)
+        }
         refreshAgents()
     }
 
-    private func applyHook(_ e: AgentHookEvent, to a: AgentState) {
-        let what = e.tool.isEmpty ? Self.short(e.detail) : (e.detail.isEmpty ? e.tool : e.tool + " " + Self.short(e.detail))
+    /// 承認待ちのまま別の要求に替わった：前のカードを消してから、新しく出す（押そうとした瞬間に中身が入れ替わらないように）
+    private func renotify(_ t: Tab, _ p: Pane) {
+        onAgentStatus?(self, t, p, .thinking)
+        onAgentStatus?(self, t, p, .approval)
+    }
+
+    /// Codex を待たせるのをやめて、端末の承認画面に任せる（画面に出るまで少しかかるので、見回りはそのあいだ待つ）
+    func letGo(_ p: Pane) {
+        guard let a = p.agent, a.holding else { return }
+        a.letGo()
+        a.lastHook = CACurrentMediaTime()
+        a.quiet = 0
+    }
+
+    /// そのタブを見た：端末の承認画面で答えてもらう（カードは片付ける）
+    private func handBack(_ t: Tab, _ p: Pane) {
+        letGo(p)
+        onAgentStatus?(self, t, p, .approval)
+    }
+
+    /// 画面でまだ承認や質問をたずねているか
+    private func asks(_ p: Pane) -> Bool { AgentScreen.scan(p.view.screenLines(p.view.term.rows)).approval }
+
+    private func applyHook(_ e: AgentHookEvent, to a: AgentState, _ p: Pane) {
+        let what = e.what
         switch e.event {
         case "UserPromptSubmit":
             a.prompt = e.prompt
@@ -771,14 +852,28 @@ final class TermWindow: NSObject, NSWindowDelegate {
             if !e.prompt.isEmpty { a.prompt = e.prompt }
             a.hookStatus = true
             if a.status != .approval { a.set(.thinking) }
+        case "PreToolUse" where e.tool == "AskUserQuestion",
+             "PermissionRequest" where e.tool == "AskUserQuestion":   // 選択式の質問：答えを待つ（答えるのはタブで）
+            if a.pending { break }      // 先に待っている承認が終わったら、画面から拾う
+            let q = e.question.isEmpty ? "Question" : e.question
+            if a.status == .approval && (!a.asking || (!e.question.isEmpty && q != a.request)) { a.newRequest() }   // 別の要求に替わった
+            if !e.question.isEmpty || a.request.isEmpty { a.request = q }
+            a.asking = true
+            a.hookStatus = true
+            a.set(.approval)
         case "PreToolUse", "BeforeTool":
             if !what.isEmpty { a.doing = what; a.hookDoing = true }
             a.hookStatus = true                  // 終わりは hooks の Stop で届く
             if a.status != .approval { a.set(.thinking) }
         case "PostToolUse", "AfterTool":
-            if a.status == .approval { a.request = ""; a.set(.thinking) }
+            // いっしょに動いていた別の道具が終わっただけなら、承認待ちのまま。
+            // 承認した道具が終わったか、たずねる画面が消えていれば先に進む（出た直後は、まだ描かれていないことがある）
+            if a.status == .approval && !a.pending && (a.requested(e) || (CACurrentMediaTime() - a.since > 1 && !asks(p))) {
+                a.request = ""
+                a.set(.thinking)
+            }
         case "PermissionRequest":
-            a.request = what.isEmpty ? a.doing : what
+            a.take(e, shell: p.view.pty.pid)
             a.hookStatus = true
             a.set(.approval)
         case "Notification":
@@ -786,25 +881,49 @@ final class TermWindow: NSObject, NSWindowDelegate {
             let m = (e.message + " " + e.type).lowercased()
             // 承認のたずねだけ使う。「入力を待っています」の知らせは使わない
             // （Done → Your turn は、そのタブを見たときに変える。AI によって変わり方がちがわないように）
+            // くわしい中身（PermissionRequest）がもう届いていれば、上書きしない
+            if a.status == .approval && !a.request.isEmpty { break }
             if m.contains("permission") || m.contains("approv") {
                 a.request = a.doing.isEmpty ? e.message : a.doing
                 a.set(.approval)
             }
+        case "SubagentStart":       // サブエージェントに任せた
+            a.hookStatus = true
+            a.doing = e.agentType.isEmpty ? "Subagent" : "Subagent · " + e.agentType
+            a.hookDoing = true
+            if a.status != .approval { a.set(.thinking) }
+        case "PreCompact":          // 会話をまとめている（長い会話で自動、または /compact）
+            a.hookStatus = true
+            a.doing = "Compacting…"
+            a.hookDoing = true
+            if a.status != .approval { a.set(.thinking) }
+        case "PostCompact":
+            if a.doing == "Compacting…" { a.doing = ""; a.hookDoing = false }
+            // /compact は Stop が来ないので、ここで終わり（自動のときは、そのまま作業が続く）
+            if e.trigger == "manual" && a.status == .thinking { a.set(.waiting) }
+        case "StopFailure":         // Claude Code：API のエラーなどで止まった
+            a.hookStatus = true
+            a.request = ""
+            a.set(.error)
+            a.doing = e.error.isEmpty ? "Stopped with an error" : e.error
+        case "Stop" where e.reason == "ERROR":     // Antigravity：エラーで止まった
+            a.hookStatus = true
+            a.request = ""
+            a.set(.error)
+            a.doing = e.error.isEmpty ? "Stopped with an error" : AgentHookEvent.short(e.error)
+        case "Stop" where e.reason == "USER_CANCELED":     // Antigravity：自分で止めた（見ているので Done は出さない）
+            a.hookStatus = true
+            a.request = ""
+            a.set(.waiting)
         case "Stop", "AfterAgent", "SessionEnd":
-            if e.idle == "false" { break }       // Antigravity：まだ続きがある
+            if e.idle == "false" { a.more = true; break }      // Antigravity：まだ続きがある（サブエージェントが動いているなど）
+            if a.pending && asks(p) { break }                  // 裏のサブエージェントの承認が、まだ残っている
             a.request = ""
             a.hookStatus = true
             a.set(.done)
         default:
             break
         }
-    }
-
-    /// 「/Users/me/app/src/login.ts」→「login.ts」、長いコマンドは短く
-    private static func short(_ s: String) -> String {
-        let one = s.replacingOccurrences(of: "\n", with: " ")
-        if !one.contains(" "), one.contains("/") { return (one as NSString).lastPathComponent }
-        return String(one.prefix(80))
     }
 
     /// いまそのタブを見ているか（アプリが前・このウィンドウが前・そのタブを出している）
@@ -816,6 +935,7 @@ final class TermWindow: NSObject, NSWindowDelegate {
     private func markSeen(_ t: Tab) {
         var changed = false
         for p in t.panes {
+            if p.agent?.holding == true && looking(at: t) { handBack(t, p) }
             guard let a = p.agent, a.status == .done, a.set(.waiting) else { continue }
             changed = true
             onAgentStatus?(self, t, p, a.status)
@@ -842,40 +962,40 @@ final class TermWindow: NSObject, NSWindowDelegate {
         onTransition?(self, .sparkle(r, count: count, color: color))
     }
 
-    /// 承認・拒否（一覧・のぞき見・トーストのボタンから）。AI が待っているキーを、その画面に送る
-    private func answer(_ i: Int, _ pi: Int, yes: Bool, sparkleAt r: NSRect?) {
-        guard tabs.indices.contains(i), tabs[i].panes.indices.contains(pi) else { return }
+    /// 承認・拒否（カードのボタンから）。押したときに出ていた要求そのものに答える（端末にキーは送らない）。
+    /// 答えられたら true。もう終わった・別の要求に替わったときは、何も送らずにその画面を開いて false。その画面がなければ nil
+    func answer(paneID: String, request: Int, yes: Bool) -> Bool? {
+        guard let i = tabs.firstIndex(where: { $0.panes.contains { $0.view.paneID == paneID } }),
+              let pi = tabs[i].panes.firstIndex(where: { $0.view.paneID == paneID }) else { return nil }
         let t = tabs[i], p = t.panes[pi]
-        guard let a = p.agent, a.status == .approval else { return }
-        p.view.pty.write(yes ? "\r" : "\u{1b}")       // Enter（はじめから選ばれている「はい、今回だけ」）/ Esc
-        a.request = ""
-        a.quiet = 0
-        a.set(yes ? .thinking : .waiting)
-        if yes, let r, animates { onTransition?(self, .sparkle(r, count: 10)) }
-        onAgentStatus?(self, t, p, a.status)
-        refreshAgents()
-    }
-
-    /// トーストのボタンから（画面の目印で探す）
-    func answer(paneID: String, yes: Bool) {
-        for (i, t) in tabs.enumerated() {
-            if let pi = t.panes.firstIndex(where: { $0.view.paneID == paneID }) {
-                answer(i, pi, yes: yes, sparkleAt: nil)
-                return
-            }
+        guard let a = p.agent, a.requestID == request, a.respond(yes) else {
+            closePeek()
+            switchTab(i, pane: pi)
+            return false
         }
+        a.quiet = 0
+        if yes { sparkle(t, count: 10) }
+        if a.next() {       // 次の要求が待っている
+            renotify(t, p)
+        } else {
+            a.request = ""
+            a.set(yes || a.kind == .codex ? .thinking : .waiting)       // Codex は、断っても作業を続ける
+            onAgentStatus?(self, t, p, a.status)
+        }
+        refreshAgents()
+        return true
     }
 
-    private func agentAction(_ a: AgentListView.Action, _ r: NSRect, in view: NSView) {
-        let scr = window.convertToScreen(view.convert(r, to: nil))
+    private func agentAction(_ a: AgentListView.Action) {
         switch a {
         case .select(let i):
             closePeek()
-            switchTab(i)
-        case .approve(let i, let pi):
-            answer(i, pi, yes: true, sparkleAt: scr)
-        case .deny(let i, let pi):
-            answer(i, pi, yes: false, sparkleAt: nil)
+            // 答えを待っている AI がいれば、その画面へ（いまの画面が待っているなら、そのまま）
+            let panes = tabs.indices.contains(i) ? tabs[i].panes : []
+            let here = panes.indices.contains(tabs[i].focus) && panes[tabs[i].focus].agent?.status == .approval
+            switchTab(i, pane: here ? nil : panes.firstIndex { $0.agent?.status == .approval })
+        case .icon(let i):
+            nextIcon(i)
         }
     }
 
@@ -890,16 +1010,16 @@ final class TermWindow: NSObject, NSWindowDelegate {
             if let a = p.agent {
                 row = AgentListView.Row(kind: a.kind, image: AgentBadge.image(a.kind, config), status: a.status,
                                         label: a.label, text: a.summary, time: a.timeText,
-                                        ask: a.status == .approval, pane: pi, labelFace: a.labelFace)
+                                        ask: a.status == .approval, labelFace: a.labelFace)
             } else if let r = p.remote {
                 // ssh などでつないでいる：バッジだけ（つないでいる先は1行目に出ているので）
                 row = AgentListView.Row(kind: nil, image: nil, status: nil, label: "", text: "",
-                                        time: "", ask: false, pane: pi, remote: r.kind)
+                                        time: "", ask: false, remote: r.kind)
             } else {
                 // AI がいないタブの2行目は空けておく（フォルダ名は1行目に出ているので）
-                row = AgentListView.Row(kind: nil, image: nil, status: nil, label: "", text: "", time: "", ask: false, pane: pi)
+                row = AgentListView.Row(kind: nil, image: nil, status: nil, label: "", text: "", time: "", ask: false)
             }
-            return AgentListView.Card(icon: icon(for: t.slot, style: .pill), color: tabColor(t), name: t.name,
+            return AgentListView.Card(icon: icon(for: t.mark, style: .pill), color: tabColor(t), name: t.name,
                                       active: i == active, split: splitKind(t), row: row,
                                       remote: t.panes[t.focus].remote != nil)
         }
@@ -914,10 +1034,13 @@ final class TermWindow: NSObject, NSWindowDelegate {
     private func refreshAgents() {
         let p = colors.palette
         if agentMode {
-            sidebar.palette = p
-            sidebar.fg = colors.foreground
-            sidebar.divider = colors.foreground.withAlphaComponent(0.18)
-            sidebar.cards = agentCards()
+            let cards = agentCards()
+            if cards != sidebar.cards || sidebar.palette != p || sidebar.fg != colors.foreground {     // 変わったときだけ描き直す
+                sidebar.palette = p
+                sidebar.fg = colors.foreground
+                sidebar.divider = colors.foreground.withAlphaComponent(0.18)
+                sidebar.cards = cards
+            }
         }
         if let pk = peek {
             pk.bg = colors.background
@@ -931,13 +1054,14 @@ final class TermWindow: NSObject, NSWindowDelegate {
             pk.place()
         }
         if !tabBar.isHidden {
-            for (i, t) in tabs.enumerated() where i < tabBar.items.count {
+            var items = tabBar.items
+            for (i, t) in tabs.enumerated() where i < items.count {
                 let s = urgentStatus(t)
-                tabBar.items[i].markColor = s?.color(p)
-                tabBar.items[i].markThinking = s == .thinking
-                tabBar.items[i].markPulse = s == .approval
+                items[i].markColor = s?.color(p)
+                items[i].markThinking = s == .thinking
+                items[i].markPulse = s == .approval
             }
-            tabBar.needsDisplay = true
+            if items != tabBar.items { tabBar.items = items; tabBar.needsDisplay = true }
         }
     }
 
@@ -950,10 +1074,7 @@ final class TermWindow: NSObject, NSWindowDelegate {
     private func openPeek() {
         let v = AgentPeekView(frame: box.bounds)
         v.autoresizingMask = [.width, .height]
-        v.list.onAction = { [weak self, weak v] a, r in
-            guard let self, let v else { return }
-            self.agentAction(a, r, in: v.list)
-        }
+        v.list.onAction = { [weak self] a in self?.agentAction(a) }
         v.onClose = { [weak self] in self?.closePeek() }
         peek = v
         box.addSubview(v)
@@ -1051,7 +1172,7 @@ final class TermWindow: NSObject, NSWindowDelegate {
         let mode = config.string("tabs.colors")
         let colored = mode == "cursor" || mode == "edge" || mode == "icon"
         tabBar.style = style
-        tabBar.items = tabs.map { TabBarView.Item(icon: icon(for: $0.slot, style: style), name: $0.name, split: splitKind($0),
+        tabBar.items = tabs.map { TabBarView.Item(icon: icon(for: $0.mark, style: style), name: $0.name, split: splitKind($0),
                                                   color: colored ? tabColor($0) : nil, alert: $0.alert,
                                                   remote: $0.panes[$0.focus].remote != nil) }
         // カーソル・キラキラの色
@@ -1144,9 +1265,21 @@ final class TermWindow: NSObject, NSWindowDelegate {
 
     static let symbolIcons = ["✦", "☾", "♪", "♡", "✿", "☘", "❄"]
 
+    /// タブのアイコンを次のものに替える（色もいっしょに替わる）
+    func nextIcon(_ i: Int) {
+        guard tabs.indices.contains(i) else { return }
+        let t = tabs[i]
+        let custom = config.string("tabs.icons") == "custom" ? config.strings("tabs.icon_list").count : 0
+        let n = custom > 0 ? custom : Self.symbolIcons.count
+        // アイコンの数と色の数（7）の両方で割り切れる所で一周させる（番号が大きくなりすぎないように）
+        t.chosen = (t.mark + 1) % (n * 7)
+        updateTabBar()
+        if let r = tabScreenRect(i) { onTransition?(self, .sparkle(r, count: 6)) }
+    }
+
     /// 通知に出すアイコン（記号のときだけ）
     func iconText(_ t: Tab) -> String {
-        let s = icon(for: t.slot, style: .pill)
+        let s = icon(for: t.mark, style: .pill)
         return s.isEmpty || s == "●" ? "✦" : s
     }
 
@@ -1169,6 +1302,7 @@ final class TermWindow: NSObject, NSWindowDelegate {
 
     func terminateAll() {
         closing = true
+        onPanesGone?(tabs.flatMap { $0.panes.map(\.view.paneID) })
         for t in tabs { for p in t.panes { p.view.stopLog(); p.view.pty.terminate() } }
     }
 
@@ -1197,13 +1331,20 @@ final class TermWindow: NSObject, NSWindowDelegate {
         onClosed?(self)
     }
 
+    /// 隠れた・また見えた：見えないあいだは、点滅のタイマーを止める
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        tabBar.updatePulse()
+        sidebar.visibilityChanged()
+        peek?.list.visibilityChanged()
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
-        for p in tabs[active].panes { p.view.needsDisplay = true }
+        for p in tabs[active].panes { p.view.keyChanged(true) }
         clearAlert()
         if tabs.indices.contains(active) { markSeen(tabs[active]) }
     }
     func windowDidResignKey(_ notification: Notification) {
-        for p in tabs[active].panes { p.view.needsDisplay = true }
+        for p in tabs[active].panes { p.view.keyChanged(false) }
     }
 }
 
@@ -1213,7 +1354,7 @@ final class TabBarView: NSView {
     enum Style { case dots, pill }
     /// 分割しているタブにつけるアイコン（SF Symbols）
     enum Split { case none, sideBySide, stacked }
-    struct Item {
+    struct Item: Equatable {
         var icon: String
         var name: String
         var split: Split = .none
@@ -1265,11 +1406,25 @@ final class TabBarView: NSView {
     var items: [Item] = [] { didSet { updatePulse() } }
     private var pulseTimer: Timer?
 
-    /// 光っているタブがあるあいだだけ、ゆっくり明滅させる
-    private func updatePulse() {
-        let need = items.contains { $0.alert || $0.markThinking || $0.markPulse || $0.remote } && !isHidden
+    private func pulses(_ it: Item) -> Bool { it.alert || it.markThinking || it.markPulse || it.remote }
+
+    /// 明滅しているタブの所だけ描き直す
+    private func pulseTick() {
+        for (i, r) in rects().enumerated() where pulses(items[i]) {
+            setNeedsDisplay(r.insetBy(dx: -Self.glowRoom, dy: -Self.glowRoom))
+            if style == .dots && i == active { setNeedsDisplay(nameRect) }
+        }
+    }
+
+    private static let glowRoom: CGFloat = 12      // アイコンのにじむ光が、タブの外に出るぶん
+    /// dots のタブ名の行
+    private var nameRect: NSRect { NSRect(x: 80, y: 26, width: max(0, bounds.width - 160), height: TabBarView.nameLine) }
+
+    /// 光っているタブがあって、ウィンドウが見えているあいだだけ、ゆっくり明滅させる
+    func updatePulse() {
+        let need = items.contains(where: pulses) && !isHidden && window?.occlusionState.contains(.visible) == true
         if need && pulseTimer == nil {
-            let t = Timer(timeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in self?.needsDisplay = true }
+            let t = Timer(timeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in self?.pulseTick() }
             RunLoop.main.add(t, forMode: .common)
             pulseTimer = t
         } else if !need {
@@ -1281,8 +1436,8 @@ final class TabBarView: NSView {
     func stopPulse() {
         pulseTimer?.invalidate()
         pulseTimer = nil
-        popTimer?.invalidate()
-        popTimer = nil
+        popTicker?.stop()
+        popTicker = nil
         popIndex = -1
     }
 
@@ -1298,7 +1453,7 @@ final class TabBarView: NSView {
     private var popIndex = -1
     private var popStart: CFTimeInterval = 0
     private var popStrength: CGFloat = 0.5
-    private var popTimer: Timer?
+    private var popTicker: Ticker?
     private static let popDuration = 0.5
 
     /// strength：弾む大きさ（0.5 なら半分の大きさから、0.18 なら少しだけ縮んだところから）
@@ -1306,18 +1461,17 @@ final class TabBarView: NSView {
         popIndex = i
         popStrength = strength
         popStart = CACurrentMediaTime()
-        guard popTimer == nil else { return }
-        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
+        guard popTicker == nil else { return }
+        popTicker = Ticker.start(screen: window?.screen) { [weak self] in
+            guard let self else { return false }
             self.needsDisplay = true
             if CACurrentMediaTime() - self.popStart > Self.popDuration {
                 self.popIndex = -1
-                self.popTimer = nil
-                timer.invalidate()
+                self.popTicker = nil
+                return false
             }
+            return true
         }
-        RunLoop.main.add(t, forMode: .common)
-        popTimer = t
     }
 
     /// 弾んでいるタブの大きさ（縮んだところから、少し大きくなりすぎて、1 に落ち着くばね）
@@ -1348,6 +1502,8 @@ final class TabBarView: NSView {
     var fg: NSColor = .white
     var accent: NSColor = .white
     var onSelect: ((Int) -> Void)?
+    var onIcon: ((Int) -> Void)?           // アイコンをダブルクリックした
+    private var iconRects: [Int: NSRect] = [:]   // 名前つきのタブで、アイコンが描かれている場所
 
     override var isFlipped: Bool { true }
 
@@ -1378,7 +1534,10 @@ final class TabBarView: NSView {
 
     override func mouseDown(with e: NSEvent) {
         let p = convert(e.locationInWindow, from: nil)
-        if let i = rects().firstIndex(where: { $0.contains(p) }) { onSelect?(i) }
+        guard let i = rects().firstIndex(where: { $0.contains(p) }) else { return }
+        // アイコンのダブルクリックで、アイコンを次のものに（丸だけのタブは、丸の全体がアイコン）
+        let onIconArea = style == .dots || (iconRects[i]?.insetBy(dx: -4, dy: -4).contains(p) ?? false)
+        if e.clickCount == 2 && onIconArea { onIcon?(i) } else { onSelect?(i) }
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -1387,9 +1546,12 @@ final class TabBarView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let rs = rects()
+        iconRects = iconRects.filter { $0.key < rs.count && style == .pill }
+        // 描き直す範囲にかかるタブだけ描く（弾んでいるタブは、少しはみ出す）
+        let hit = rs.indices.filter { rs[$0].insetBy(dx: -Self.glowRoom * 2, dy: -Self.glowRoom * 2).intersects(dirtyRect) }
         switch style {
-        case .dots: drawDots(rs)
-        case .pill: drawPills(rs)
+        case .dots: drawDots(rs, hit)
+        case .pill: for i in hit { withPop(i, rs[i]) { drawPill(i, rs[i]) } }
         }
     }
 
@@ -1411,8 +1573,9 @@ final class TabBarView: NSView {
         str.draw(with: box, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
 
-    private func drawDots(_ rs: [NSRect]) {
-        for (i, r) in rs.enumerated() {
+    private func drawDots(_ rs: [NSRect], _ hit: [Int]) {
+        for i in hit {
+            let r = rs[i]
             let on = i == active
             let it = items[i]
             let size: CGFloat = it.icon == "●" ? 7 : 13
@@ -1434,7 +1597,7 @@ final class TabBarView: NSView {
             }
         }
         guard items.indices.contains(active) else { return }
-        let line = NSRect(x: 80, y: 26, width: max(0, bounds.width - 160), height: TabBarView.nameLine)
+        let line = nameRect
         let it = items[active]
         let font = NSFont.systemFont(ofSize: 10.5)
         let col = fg.withAlphaComponent(0.6)
@@ -1454,12 +1617,6 @@ final class TabBarView: NSView {
         let h = ceil(font.ascender - font.descender)
         str.draw(with: NSRect(x: line.minX, y: line.midY - h / 2, width: line.width, height: h),
                  options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
-    }
-
-    private func drawPills(_ rs: [NSRect]) {
-        for (i, r) in rs.enumerated() {
-            withPop(i, r) { drawPill(i, r) }
-        }
     }
 
     private func drawPill(_ i: Int, _ r: NSRect) {
@@ -1503,6 +1660,10 @@ final class TabBarView: NSView {
         let cy = inner.midY + (font.ascender + font.descender) / 2 - (font.xHeight / 2)
         str.draw(with: NSRect(x: x0, y: inner.midY - h / 2, width: tw, height: h),
                  options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        if !it.icon.isEmpty {
+            let iw = ceil(NSAttributedString(string: it.icon, attributes: [.font: font]).size().width)
+            iconRects[i] = NSRect(x: x0, y: inner.midY - h / 2, width: iw, height: h)
+        }
         if let mc = it.markColor {
             let mx = x0 + tw + 5
             if it.markThinking {
