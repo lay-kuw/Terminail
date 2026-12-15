@@ -93,6 +93,7 @@ final class Config {
         "split-direction": "split.direction",
         "agent-mode": "agent.mode", "agent-icon-claude": "agent.icon_claude",
         "agent-icon-codex": "agent.icon_codex", "agent-icon-antigravity": "agent.icon_antigravity",
+        "agent-icon-opencode": "agent.icon_opencode",
         "command": "shell.program", "scrollback-limit": "shell.scrollback", "macos-option-as-alt": "shell.option_as_meta",
     ]
 
@@ -230,13 +231,14 @@ final class Config {
     split-direction = left-right
 
     # AI mode (⌘\\): tabs line up on the left and show what each AI agent is doing
-    # (Claude Code, Codex, Antigravity CLI). ⌘\\ switches only the window in front.
+    # (Claude Code, Codex, Antigravity CLI, OpenCode). ⌘\\ switches only the window in front.
     # Should Terminail start, and each new window (⌘N) open, in AI mode?
     agent-mode = false
     # Your own icon for each agent (an image file). Leave empty for the built-in name badges
     # agent-icon-claude = ~/Pictures/claude.png
     # agent-icon-codex = ~/Pictures/codex.png
     # agent-icon-antigravity = ~/Pictures/antigravity.png
+    # agent-icon-opencode = ~/Pictures/opencode.png
 
     # Tell you when a long command finishes (only for tabs and windows you aren't looking at)
     # toast (card at the top right) / system (macOS notification) / dock (Dock bounce) / tab (glowing tab icon) / off
@@ -308,6 +310,7 @@ final class Config {
     agent-icon-claude =
     agent-icon-codex =
     agent-icon-antigravity =
+    agent-icon-opencode =
     smooth-scroll = true
     notify = toast, dock, tab
     notify-after = 10

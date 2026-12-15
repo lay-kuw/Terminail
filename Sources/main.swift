@@ -402,7 +402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let a = NSAlert()
         a.messageText = "Let Terminail see what your AI agents are doing?"
         a.informativeText = """
-            Terminail can add small hooks to Claude Code, Codex and Antigravity CLI, \
+            Terminail can add small hooks to Claude Code, Codex, Antigravity CLI and OpenCode, \
             so it knows right away when one is thinking, done, or needs your OK.
 
             Your other settings stay as they are, and a backup is saved next to each file. \

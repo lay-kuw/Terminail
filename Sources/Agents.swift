@@ -3,18 +3,19 @@ import CoreText
 
 // MARK: - AI エージェント
 //
-// タブの中で Claude Code・Codex・Antigravity CLI が動いていたら見分けて、
+// タブの中で Claude Code・Codex・Antigravity CLI・OpenCode が動いていたら見分けて、
 // 「考え中」「承認待ち」などの様子を、hooks と画面の文字から読み取る。
 
 /// 対応している AI
 enum AgentKind: String, CaseIterable {
-    case claude, codex, antigravity
+    case claude, codex, antigravity, opencode
 
     var title: String {
         switch self {
         case .claude: return "Claude"
         case .codex: return "Codex"
         case .antigravity: return "Antigravity"
+        case .opencode: return "OpenCode"
         }
     }
 
@@ -24,6 +25,7 @@ enum AgentKind: String, CaseIterable {
         case .claude: return NSColor(srgbRed: 1.00, green: 0.77, blue: 0.64, alpha: 1)   // ピーチ
         case .codex: return NSColor(srgbRed: 0.83, green: 0.75, blue: 1.00, alpha: 1)    // ラベンダー
         case .antigravity: return NSColor(srgbRed: 0.66, green: 0.90, blue: 1.00, alpha: 1)   // 水色
+        case .opencode: return NSColor(srgbRed: 1.00, green: 0.92, blue: 0.62, alpha: 1)      // レモン
         }
     }
 
@@ -37,6 +39,7 @@ enum AgentKind: String, CaseIterable {
         if named("claude") || inPath("claude-code") { return .claude }
         if named("codex") || inPath("@openai/codex") { return .codex }
         if named("agy") || named("antigravity") || inPath("antigravity") { return .antigravity }
+        if named("opencode") || inPath("opencode-ai") { return .opencode }
         return nil
     }
 }
@@ -305,6 +308,7 @@ enum AgentScreen {
                 info.busy = true
                 info.activity = activityText(raw)
             }
+            if l.contains("esc interrupt") { info.busy = true }     // OpenCode：「⬝⬝■■ esc interrupt」
             // Antigravity：サブエージェントだけが動いているあいだは、下の行に「1 subagent(s)」と出る
             if l.contains("subagent(s)") { subagents = true }
             if l.contains("do you want") || l.contains("allow this") || l.contains("would you like to run")
@@ -313,6 +317,8 @@ enum AgentScreen {
                 if asked < 0 { asked = k }
             }
             if asked >= 0 && yes < 0 && has(yesOption, raw) { yes = k }
+            // OpenCode：選択肢が横に並ぶ（「Allow once   Always allow   Reject」）
+            if asked >= 0 && l.contains("allow once") && l.contains("reject") { yn = true }
             if has(pointed, raw) { pointer = k }
             if isKeyHint(l) { hint = k }
             // 「(y/n)」で聞く形は、いちばん下の数行にあるときだけ
@@ -471,7 +477,7 @@ enum HookCLI {
         let input = json["tool_input"] as? [String: Any] ?? call["args"] as? [String: Any] ?? [:]
         var lower: [String: Any] = [:]
         for (k, v) in input { lower[k.lowercased()] = v }
-        let keys = ["command", "commandline", "file_path", "absolutepath", "targetfile", "path", "pattern", "url", "query"]
+        let keys = ["command", "commandline", "file_path", "filepath", "absolutepath", "targetfile", "path", "pattern", "url", "query"]
         let detail = keys.map { str(lower[$0]) }.first { !$0.isEmpty } ?? ""
         let tool = [json["tool_name"], json["tool"], call["name"]].map(str).first { !$0.isEmpty } ?? ""
         let prompt = str(json["prompt"]).isEmpty ? str(json["lastUserInput"]) : str(json["prompt"])
@@ -884,6 +890,7 @@ enum AgentHooks {
             backup(t.file)
             if write(root, t.file) { added.append(t.kind.title) }
         }
+        if OpenCodePlugin.install(exe) { added.append(AgentKind.opencode.title) }
         return added
     }
 
@@ -895,6 +902,7 @@ enum AgentHooks {
             strip(&root, t)
             if !before.isEqual(to: root) { _ = write(root, t.file) }
         }
+        OpenCodePlugin.remove()
     }
 
     private static func strip(_ root: inout [String: Any], _ t: Target) {
@@ -936,6 +944,128 @@ enum AgentHooks {
         let b = path + ".terminail-backup"
         let fm = FileManager.default
         if fm.fileExists(atPath: path) && !fm.fileExists(atPath: b) { try? fm.copyItem(atPath: path, toPath: b) }
+    }
+}
+
+// MARK: - OpenCode のプラグイン
+
+/// OpenCode は、AI が裏の共有サーバーで動くので、サーバーの hooks からはどのタブの話かわからない。
+/// そこで、タブの中で動く画面（TUI）の側にプラグインを置き、そのタブで開いている会話の知らせだけを
+/// `Terminail --hook opencode …` に渡す（Claude Code の hooks と同じ形の JSON で）
+enum OpenCodePlugin {
+    static var config: String { NSHomeDirectory() + "/.config/opencode" }
+    static var dir: String { config + "/plugins/terminail" }
+    static var file: String { dir + "/tui.js" }
+    /// Terminail が置いたファイルの目印
+    static let mark = "// Placed by Terminail."
+
+    /// OpenCode が入っていれば、プラグインを置く（いまのアプリの場所を指すように、ちがっていれば書き直す）。置いてあれば true
+    static func install(_ exe: String) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: config) else { return false }
+        let text = source(exe)
+        if (try? String(contentsOfFile: file, encoding: .utf8)) == text { return true }
+        // 同じ名前で自分のものではないファイルがあれば、触らない
+        if fm.fileExists(atPath: file), (try? String(contentsOfFile: file, encoding: .utf8))?.hasPrefix(mark) != true { return false }
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        return (try? text.write(toFile: file, atomically: true, encoding: .utf8)) != nil
+    }
+
+    /// Terminail が置いたファイルのときだけ消す
+    static func remove() {
+        guard (try? String(contentsOfFile: file, encoding: .utf8))?.hasPrefix(mark) == true else { return }
+        try? FileManager.default.removeItem(atPath: file)
+        rmdir(dir)      // 空のときだけ消える（ほかのファイルがあれば残る）
+    }
+
+    static func source(_ exe: String) -> String {
+        let quoted = (try? JSONSerialization.data(withJSONObject: [exe])).flatMap { String(data: $0, encoding: .utf8) }.map { String($0.dropFirst().dropLast()) } ?? "\"\""
+        return mark + #"""
+         Tells Terminail's AI mode what OpenCode is doing in this tab
+        // (thinking, waiting for your OK, done). Turning hooks off in Terminail removes this file.
+        import { Plugin } from "@opencode/plugin/tui"
+        import { spawn } from "node:child_process"
+
+        const app = \#(quoted)
+
+        export default Plugin.define({
+          id: "terminail",
+          setup(context) {
+            if (!process.env.TERMINAIL_PANE) return
+            const names = new Map(), prompts = new Map(), dirs = new Map(), asked = new Map(), questions = new Set()
+            const send = (event, body) => {
+              try {
+                const p = spawn(app, ["--hook", "opencode", event], { stdio: ["pipe", "ignore", "ignore"] })
+                p.on("error", () => {})
+                p.stdin.on("error", () => {})
+                p.stdin.end(JSON.stringify(body))
+              } catch {}
+            }
+            // The conversation open in this tab (events from other tabs come here too)
+            const shown = () => { try { const r = context.ui.router.current(); return r?.type === "session" ? r.sessionID : "" } catch { return "" } }
+            const root = (id) => { try { const r = context.data.session.root(id); return typeof r === "string" ? r : r?.id ?? id } catch { return id } }
+            context.data.listen(({ details: e }) => {
+              const d = e?.data ?? {}
+              const id = d.sessionID ?? d.form?.sessionID
+              if (!id) return
+              if (e.location?.directory) dirs.set(id, e.location.directory)
+              if (e.type === "session.inbox.enqueued" && d.item?.type === "user") prompts.set(id, d.item.payload?.text ?? "")
+              if (e.type === "session.tool.input.started") names.set(d.id, d.name)
+              const top = shown()
+              if (!top || (id !== top && root(id) !== top)) return
+              const base = { session_id: top, cwd: dirs.get(id) ?? dirs.get(top) ?? "" }
+              const main = id === top
+              switch (e.type) {
+                case "session.execution.started":
+                  if (main) send("UserPromptSubmit", { ...base, prompt: prompts.get(id) ?? "" })
+                  break
+                case "session.tool.called": {
+                  // The question tool goes by Claude Code's name, so the card shows the question itself
+                  const name = names.get(d.id) ?? ""
+                  if (name === "question") questions.add(id)
+                  send("PreToolUse", { ...base, tool_name: name === "question" ? "AskUserQuestion" : name, tool_input: d.input ?? {} })
+                  break
+                }
+                case "permission.asked": {
+                  const what = (d.resources ?? []).join(" ")
+                  const ask = { ...base, tool_name: d.action ?? "", tool_input: ["shell", "bash"].includes(d.action) ? { command: what } : { pattern: what } }
+                  asked.set(d.id, ask)
+                  send("PermissionRequest", ask)
+                  break
+                }
+                case "permission.replied": {
+                  const ask = asked.get(d.requestID)
+                  asked.delete(d.requestID)
+                  if (ask) send("PostToolUse", ask)
+                  break
+                }
+                case "form.created": {
+                  if (questions.has(id)) break      // Already sent with the question itself
+                  const f = d.form ?? {}
+                  const q = f.title ?? f.message ?? f.questions?.[0]?.question ?? f.fields?.[0]?.label ?? ""
+                  send("PermissionRequest", { ...base, tool_name: "AskUserQuestion", tool_input: { questions: [{ question: String(q) }] } })
+                  break
+                }
+                case "form.replied":
+                case "form.cancelled":
+                  questions.delete(id)
+                  send("PostToolUse", { ...base, tool_name: "AskUserQuestion", tool_input: {} })
+                  break
+                case "session.execution.succeeded":
+                  if (main) send("Stop", base)
+                  break
+                case "session.execution.interrupted":
+                  if (main) send("Stop", { ...base, terminationReason: "USER_CANCELED" })
+                  break
+                case "session.execution.failed":
+                  if (main) send("StopFailure", { ...base, error: d.error ?? "" })
+                  break
+              }
+            })
+          },
+        })
+
+        """#
     }
 }
 

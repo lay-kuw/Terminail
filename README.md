@@ -45,7 +45,7 @@
 - **⌨️ Summon with a hotkey**: `⌥ Space` shows or hides every window at once, with a fade / particle / glitch entrance
 - **✦ Tabs**: each tab gets an icon (✦ ☾ ♪ ♡ ...) and its own color. With 2+ tabs, the window edge glows in the tab's color
 - **◫ Split panes**: `⌘W` splits a tab into two panes, side by side or stacked. Each tab splits on its own
-- **🤖 AI mode**: `⌘\` lines your tabs up on the left and shows what Claude Code, Codex and Antigravity CLI are doing in each one: thinking, done, or waiting for your OK. Click to jump straight to the one that needs you
+- **🤖 AI mode**: `⌘\` lines your tabs up on the left and shows what Claude Code, Codex, Antigravity CLI and OpenCode are doing in each one: thinking, done, or waiting for your OK. Click to jump straight to the one that needs you
 - **💖 Playful bits**: sparkles when you type, press Enter, or delete. The cursor glides, the screen wiggles on a bell, the cursor "breathes" when you're idle, and tabs and panes pop in and poof away with a little sparkle
 - **🌠 Gliding-light scrollbar**: a little light slides along the right edge to show where you are. You can grab it and drag, too
 - **🔔 Long-command alerts**: when a command finishes in a tab you aren't looking at, a toast, the Dock, and the tab icon let you know
@@ -145,7 +145,7 @@ To make a disk image to share (`build/Terminail <version>.dmg`), run `bash build
 
 - `⌘\` switches between the normal layout and AI mode. In AI mode your tabs line up on the left, and the terminal sits to the right of them, looking just the same as usual
 - Each window has its own mode: `⌘\` switches only the window in front. `agent-mode = true` in the config makes Terminail start, and every new window open, in AI mode
-- Each tab card shows its icon and folder, which AI is running (Claude, Codex or Antigravity), and what it is up to. While an agent is thinking, the card also counts how long it has been thinking
+- Each tab card shows its icon and folder, which AI is running (Claude, Codex, Antigravity or OpenCode), and what it is up to. While an agent is thinking, the card also counts how long it has been thinking
 - Statuses: **Hello World ₍ᐢ. .ᐢ₎♡** (just started), **Thinking** (dots that ripple like a wave), **Needs you** (the tab glows light purple with a little sparkle, waiting for your OK), **Your turn**, **Done** (with a little sparkle), **Error**
 - When an agent asks for permission, click its card to go to the pane that's asking and answer there
 - Hover a card and it lights up softly, like glass, in its tab color
@@ -153,15 +153,15 @@ To make a disk image to share (`build/Terminail <version>.dmg`), run `bash build
 - In AI mode, `⌘L` peeks at every agent in a bigger glass panel. Click a card, or move with the arrow keys and press `Return`, to jump to that tab
 - In the normal layout, tabs still get a small mark: bouncing dots while thinking, a pulsing dot and glowing icon when an agent needs you
 - If an agent needs you in a tab you aren't looking at (even while Terminail is in front), a card pops up at the top right showing what it wants to do (the tool, what it's for, and the command with its folder, or the file with its changes), and the Dock icon shows how many are waiting
-  - **Approve** and **Deny** answer that exact request (Claude Code and Codex, with hooks on): allow it once, or stop it. Nothing is typed into your terminal, and there is no "always allow" button on purpose. Answer in the terminal instead and the card goes away. Long commands and edits scroll inside the card, and **Approve** lights up once you reach the end. Codex asks in its tab instead when you open the tab, close the card, or don't answer within 2 minutes. Antigravity and anything the card can't check or show in full get an **Open Terminail** button
-  - When the agent asks you a question with options to pick from (Claude Code, or Codex in Plan mode), the card shows the question with an **Open Terminail** button. You answer in the tab, where you can see every option
+  - **Approve** and **Deny** answer that exact request (Claude Code and Codex, with hooks on): allow it once, or stop it. Nothing is typed into your terminal, and there is no "always allow" button on purpose. Answer in the terminal instead and the card goes away. Long commands and edits scroll inside the card, and **Approve** lights up once you reach the end. Codex asks in its tab instead when you open the tab, close the card, or don't answer within 2 minutes. Antigravity, OpenCode and anything the card can't check or show in full get an **Open Terminail** button
+  - When the agent asks you a question with options to pick from (Claude Code, OpenCode, or Codex in Plan mode), the card shows the question with an **Open Terminail** button. You answer in the tab, where you can see every option
   - Hover a card and click **×** to close it without answering. When one card goes away, the ones below slide up
 - `notify-approval` picks how you're asked: `toast` (default), `system` (a macOS notification; click it to go to the pane that's asking), or both (`toast, system`). Once you answer in Terminail, or the agent moves on, the notification goes away by itself
 - Closing the last window (red button or `exit` in the last tab) quits Terminail completely, stopping any running agents. `⌘Q` asks before stopping running agents
-- **Which AI**: Terminail looks at the program running in each pane: `claude`, `codex` and `agy` (Antigravity CLI)
-- **Hooks**: the first time you turn on AI mode, Terminail asks to add small hooks to those tools' settings (`~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.gemini/config/hooks.json`). Your other settings stay as they are, and the original file is saved next to it as `*.terminail-backup`. With hooks, Terminail knows the moment an agent is thinking, done or needs you. It also shows when an agent hands work to a subagent or compacts the conversation, and marks it **Error** when it stops on an API error. Without hooks, it reads the screen instead. Codex asks you once to trust the new hooks (`/hooks`)
+- **Which AI**: Terminail looks at the program running in each pane: `claude`, `codex`, `agy` (Antigravity CLI) and `opencode`
+- **Hooks**: the first time you turn on AI mode, Terminail asks to add small hooks to those tools' settings (`~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.gemini/config/hooks.json`). Your other settings stay as they are, and the original file is saved next to it as `*.terminail-backup`. With hooks, Terminail knows the moment an agent is thinking, done or needs you. It also shows when an agent hands work to a subagent or compacts the conversation, and marks it **Error** when it stops on an API error. Without hooks, it reads the screen instead. Codex asks you once to trust the new hooks (`/hooks`). For OpenCode, Terminail instead adds a small plugin file (`~/.config/opencode/plugins/terminail/tui.js`) that only speaks up when OpenCode runs inside Terminail; OpenCode tabs you open after that pick it up
 - To be asked about hooks again, delete `~/.config/terminail/agent-hooks`
-- **Icons**: each agent gets a small name badge. To use your own pictures, point `agent-icon-claude`, `agent-icon-codex` and `agent-icon-antigravity` at image files on your Mac
+- **Icons**: each agent gets a small name badge. To use your own pictures, point `agent-icon-claude`, `agent-icon-codex`, `agent-icon-antigravity` and `agent-icon-opencode` at image files on your Mac
 
 </details>
 
@@ -324,13 +324,14 @@ tab-colors = edge
 split-direction = left-right
 
 # AI mode (⌘\): tabs line up on the left and show what each AI agent is doing
-# (Claude Code, Codex, Antigravity CLI). ⌘\ switches only the window in front.
+# (Claude Code, Codex, Antigravity CLI, OpenCode). ⌘\ switches only the window in front.
 # Should Terminail start, and each new window (⌘N) open, in AI mode?
 agent-mode = false
 # Your own icon for each agent (an image file). Leave empty for the built-in name badges
 # agent-icon-claude = ~/Pictures/claude.png
 # agent-icon-codex = ~/Pictures/codex.png
 # agent-icon-antigravity = ~/Pictures/antigravity.png
+# agent-icon-opencode = ~/Pictures/opencode.png
 
 # Tell you when a long command finishes (only for tabs and windows you aren't looking at)
 # toast (card at the top right) / system (macOS notification) / dock (Dock bounce) / tab (glowing tab icon) / off
@@ -401,7 +402,7 @@ palette = 12=#9AB8FF
 - 🔺 Emoji (single emoji show up fine, but combined ones like 👩‍💻 and skin-tone variants break)
 - ✅ Scrollback, the alternate screen (vim / less / htop and friends), bracketed paste, mouse wheel for apps that ask for it
 - ✅ Tabs, split panes (up to two per tab), multiple windows, search, logging
-- ✅ AI mode for Claude Code, Codex and Antigravity CLI
+- ✅ AI mode for Claude Code, Codex, Antigravity CLI and OpenCode
 - ✅ Text rewraps when you change the window width or font size (nothing disappears when you make it narrow). While dragging, text stays pinned to the top left, and the padding tidies up when you let go
 - ✅ Long lines wrapped by the window width stay as one line when copied or logged
 - ✅ Answers the usual "what can you do?" questions from apps (XTVERSION, text / background / cursor colors, DECRQM), so tools can tell what Terminail supports
